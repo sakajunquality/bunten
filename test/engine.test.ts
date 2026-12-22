@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { Semaphore, QueueFullError } from "../src/core/semaphore.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
 import type { StoredObject } from "../src/storage/types.ts";
+import pkg from "../package.json" with { type: "json" };
 import { cleanupSpoolDirs, fakeUpstream, makeApp, sleep, sri, type FakeUpstream } from "./helpers.ts";
 
 afterAll(cleanupSpoolDirs);
@@ -541,6 +542,13 @@ describe("security", () => {
     expect(h.get("cookie")).toBeNull();
     expect(h.get("x-forwarded-for")).toBeNull();
     expect(h.get("accept-encoding")).toBe("identity");
+  });
+
+  test("upstream requests carry bunten's own User-Agent with the package version", async () => {
+    const up = upstream(() => new Response("{}", { headers: { "content-type": "application/json" } }));
+    const t = makeApp(up.url);
+    await t.get("/npm/is-odd", { headers: { "user-agent": "evil-client/9.9" } });
+    expect(up.requests[0]!.headers.get("user-agent")).toBe(`bunten/${pkg.version} (+pull-through cache)`);
   });
 
   test("requests with Authorization share the anonymous cache entry", async () => {
