@@ -310,8 +310,10 @@ URL must name the exact release and platform.
 - **Public repositories only.** bunten sends no credentials, so assets of
   private repositories answer 404.
 - **Not served:** `/releases/latest/download/...`, source archives
-  (`/archive/...`), and tags that need percent-encoding in the URL, such as
-  tags that contain `/` or `@`.
+  (`/archive/...`), tags that need percent-encoding in the URL, such as tags
+  that contain `/` or `@`, and tag or asset names longer than 100 characters.
+- **Large assets.** The whole download must finish within
+  `BUNTEN_UPSTREAM_TIMEOUT` and fit in `BUNTEN_MAX_OBJECT_BYTES`.
 
 ## Configuration
 
@@ -322,7 +324,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | -------- | ------- | ------- |
 | `BUNTEN_HOST` | `0.0.0.0` | Listen address |
 | `BUNTEN_PORT` | `8080` | Listen port |
-| `BUNTEN_ADAPTERS` | `npm,go` | Enabled adapters: `npm`, `go`, `github` |
+| `BUNTEN_ADAPTERS` | `npm,go` | Enabled adapters: `npm`, `go`, `github`. An unknown name stops startup |
 | `BUNTEN_NPM_UPSTREAM` | `https://registry.npmjs.org` | npm upstream base URL |
 | `BUNTEN_GO_UPSTREAM` | `https://proxy.golang.org` | Go upstream base URL |
 | `BUNTEN_NPM_NEGATIVE_TTL` | `0` (off) | How long npm 404/410 answers are cached |
@@ -350,7 +352,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
 | `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/tmp/bunten-spool` in the image) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
-| `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Timeout for one upstream request |
+| `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
 
 Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
 `MB`/`MiB` and `GB`/`GiB`.
@@ -386,9 +388,10 @@ hostile:
   never derived from the request. Query strings are ignored and never
   forwarded.
 - **Redirects.** For GitHub, bunten follows an upstream redirect only to the
-  upstream's own host or to a host in `BUNTEN_GITHUB_REDIRECT_HOSTS`, over
-  https, and checks every hop before contacting it. For npm and Go it follows
-  whatever redirect the configured upstream sends.
+  upstream's own host or to a host in `BUNTEN_GITHUB_REDIRECT_HOSTS`, and
+  checks every hop before contacting it. The target must use https, unless
+  `BUNTEN_GITHUB_UPSTREAM` itself is set to an `http` URL. For npm and Go it
+  follows whatever redirect the configured upstream sends.
 - **Allowlisted repositories.** The GitHub adapter serves only the
   repositories in `BUNTEN_GITHUB_REPOS`, so clients cannot use bunten to fetch
   and store assets of arbitrary repositories.
@@ -470,7 +473,8 @@ it in `src/server.ts`.
 - **GitHub release assets are neither verified nor refreshed.** bunten keeps
   the first copy of an asset even if it is replaced upstream. The allowlist
   has no wildcards. `/releases/latest/download/...`, source archives, tags that
-  need percent-encoding and private repositories are not served.
+  need percent-encoding, tag or asset names over 100 characters and private
+  repositories are not served.
 - **npm and Go follow any upstream redirect.** Only the GitHub adapter limits
   redirect targets.
 - **No progressive serving on a cold miss.** The client receives nothing until

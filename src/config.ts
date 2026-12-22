@@ -118,21 +118,31 @@ function githubRepos(s: string): string[] {
   return [...seen.values()];
 }
 
+/**
+ * Parse redirect hosts into the form `URL.host` has for an https URL, which is
+ * what a redirect target is compared with: lowercase, IPv6 compressed, and
+ * without the port when it is 443.
+ */
 function redirectHosts(s: string): string[] {
-  return list(s).map((entry) => {
-    let host: string;
-    try {
-      host = new URL(`https://${entry}`).host;
-    } catch {
-      host = "";
+  const hosts = new Set<string>();
+  for (const entry of list(s)) {
+    let host = "";
+    if (/^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:\d+)?$/.test(entry)) {
+      try {
+        host = new URL(`https://${entry}`).host;
+      } catch {
+        // Reported below.
+      }
     }
-    // Only a bare "host" or "host:port" survives the round trip unchanged.
-    if (host !== entry.toLowerCase() || !/^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(:\d+)?$/.test(host)) {
+    if (host === "") {
       throw new Error(`BUNTEN_GITHUB_REDIRECT_HOSTS: ${JSON.stringify(entry)} is not a host or host:port`);
     }
-    return host;
-  });
+    hosts.add(host);
+  }
+  return [...hosts];
 }
+
+const ADAPTER_NAMES = ["npm", "go", "github"];
 
 export function loadConfig(env: Env = process.env): Config {
   const get = (k: string, d: string) => {
@@ -141,6 +151,11 @@ export function loadConfig(env: Env = process.env): Config {
   };
   const opt = (k: string) => (env[k] ? env[k] : undefined);
   const adapters = new Set(list(get("BUNTEN_ADAPTERS", "npm,go")));
+  for (const name of adapters) {
+    if (!ADAPTER_NAMES.includes(name)) {
+      throw new Error(`BUNTEN_ADAPTERS: unknown adapter ${JSON.stringify(name)} (use ${ADAPTER_NAMES.join(", ")})`);
+    }
+  }
   const repos = githubRepos(get("BUNTEN_GITHUB_REPOS", ""));
   if (adapters.has("github") && repos.length === 0) {
     throw new Error("BUNTEN_GITHUB_REPOS must list at least one owner/repo when the github adapter is enabled");

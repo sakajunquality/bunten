@@ -15,8 +15,8 @@
  * Clients that need integrity must verify the download themselves.
  *
  * Not routed: `/releases/latest/download/...` (moves with each release), source
- * archives (generated on demand), and tags that need percent-encoding in the URL
- * (for example tags that contain "/").
+ * archives (generated on demand), tags that need percent-encoding in the URL
+ * (for example tags that contain "/"), and tag or asset names over 100 characters.
  */
 
 import { safeSegments } from "../core/path.ts";
@@ -25,8 +25,13 @@ import type { Adapter, Route } from "../core/types.ts";
 /** GitHub user or organization name. */
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
-const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$/;
-const ASSET_RE = /^[A-Za-z0-9._+~@-]{1,255}$/;
+/**
+ * Tag and asset names are capped at 100 characters. The fs backend escapes each
+ * uppercase letter to two characters and appends a temp suffix of up to 49
+ * characters while writing, and a file name may be at most 255 bytes.
+ */
+const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$/;
+const ASSET_RE = /^[A-Za-z0-9._+~@-]{1,100}$/;
 
 /**
  * Parse one allowlist entry ("owner/repo"). Returns the entry as written, or

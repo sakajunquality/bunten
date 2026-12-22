@@ -1,10 +1,19 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { classifyGithub, parseRepo, repoIndex } from "../src/adapters/github.ts";
 import { loadConfig } from "../src/config.ts";
 import { redirectAllowed } from "../src/core/engine.ts";
+import { FsStorage } from "../src/storage/fs.ts";
 import { cleanupSpoolDirs, fakeUpstream, makeApp, type FakeUpstream } from "./helpers.ts";
 
 afterAll(cleanupSpoolDirs);
+
+const tempDirs: string[] = [];
+afterAll(() => {
+  for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
 
 let upstreams: FakeUpstream[] = [];
 function upstream(handler: Parameters<typeof fakeUpstream>[0]): FakeUpstream {
@@ -100,6 +109,13 @@ describe("github classification", () => {
     expect(classifyGithub(path, repos).class).toBe("deny");
   });
 
+  test("tag and asset names are capped at 100 characters", () => {
+    const path = (tag: string, asset: string) => `/oven-sh/bun/releases/download/${tag}/${asset}`;
+    expect(classifyGithub(path("v".repeat(100), "a".repeat(100)), repos).class).toBe("immutable");
+    expect(classifyGithub(path("v".repeat(101), "a.zip"), repos).class).toBe("deny");
+    expect(classifyGithub(path("v1", "a".repeat(101)), repos).class).toBe("deny");
+  });
+
   test("with an empty allowlist every path is denied", () => {
     expect(classifyGithub(ASSET, repoIndex([])).class).toBe("deny");
   });
@@ -139,12 +155,26 @@ describe("github configuration", () => {
     expect(() => loadConfig({ BUNTEN_GITHUB_REPOS: entry })).toThrow(/BUNTEN_GITHUB_REPOS/);
   });
 
+  test("an unknown adapter name fails at startup", () => {
+    expect(() => loadConfig({ BUNTEN_ADAPTERS: "npm,go,githbu", BUNTEN_GITHUB_REPOS: "oven-sh/bun" })).toThrow(/unknown adapter "githbu"/);
+    expect(loadConfig({ BUNTEN_ADAPTERS: " go , npm " }).go.enabled).toBe(true);
+  });
+
   test("redirect hosts are lowercased and may carry a port", () => {
     const c = loadConfig({ BUNTEN_GITHUB_REDIRECT_HOSTS: "Assets.Example.com, 127.0.0.1:9000" });
     expect(c.github.redirectHosts).toEqual(["assets.example.com", "127.0.0.1:9000"]);
   });
 
-  test.each(["https://assets.example.com", "assets.example.com/path", "user@assets.example.com", "*.example.com", "a b"])(
+  // A redirect target is compared by `URL.host`, so entries take that form.
+  test("redirect hosts are stored the way URL.host spells them", () => {
+    const c = loadConfig({
+      BUNTEN_GITHUB_REDIRECT_HOSTS: "assets.example.com:443,ASSETS.example.com,[0:0:0:0:0:0:0:1]:8443,[::1]:443,assets.example.com:8443",
+    });
+    expect(c.github.redirectHosts).toEqual(["assets.example.com", "[::1]:8443", "[::1]", "assets.example.com:8443"]);
+    for (const h of c.github.redirectHosts) expect(new URL(`https://${h}/x`).host).toBe(h);
+  });
+
+  test.each(["https://assets.example.com", "assets.example.com/path", "user@assets.example.com", "*.example.com", "a b", "host:port", "host:99999", "[::1"])(
     "redirect host %p is rejected",
     (entry) => {
       expect(() => loadConfig({ BUNTEN_GITHUB_REDIRECT_HOSTS: entry })).toThrow(/BUNTEN_GITHUB_REDIRECT_HOSTS/);
@@ -266,6 +296,87 @@ describe("github release assets", () => {
     expect(await t.storage.get(KEY)).toBeNull();
   });
 
+  test.each([301, 302, 303, 307, 308])("a %d redirect is followed", async (status) => {
+    const assets = upstream(() => new Response(bytes));
+    const github = upstream(() => new Response(null, { status, headers: { location: `${assets.url}/blob` } }));
+    const t = githubApp(github, [assets]);
+
+    const r = await t.get(`/github${ASSET}`);
+    expect(r.status).toBe(200);
+    expect(new Uint8Array(await r.arrayBuffer())).toEqual(bytes);
+    expect(assets.requests[0]!.method).toBe("GET");
+  });
+
+  test("a redirect to credentials on an allowed host is refused", async () => {
+    const assets = upstream(() => new Response(bytes));
+    const github = upstream(() => new Response(null, { status: 302, headers: { location: `http://user:pw@${hostOf(assets)}/blob` } }));
+    const t = githubApp(github, [assets]);
+
+    expect((await t.get(`/github${ASSET}`)).status).toBe(502);
+    expect(assets.requests.length).toBe(0);
+  });
+
+  test("a redirect with an unparsable Location is a 502", async () => {
+    const github = upstream(() => new Response(null, { status: 302, headers: { location: "http://[" } }));
+    const t = githubApp(github, []);
+
+    const r = await t.get(`/github${ASSET}`);
+    expect(r.status).toBe(502);
+    expect(await r.text()).toContain("invalid Location");
+  });
+
+  test("a 404 behind the redirect is 404 and is remembered", async () => {
+    const assets = upstream(() => new Response("gone", { status: 404 }));
+    const github = upstream(() => new Response(null, { status: 302, headers: { location: `${assets.url}/blob` } }));
+    const t = githubApp(github, [assets]);
+
+    expect((await t.get(`/github${ASSET}`)).status).toBe(404);
+    const r = await t.get(`/github${ASSET}`);
+    expect(r.status).toBe(404);
+    expect(r.headers.get("x-bunten-cache")).toBe("NEGATIVE");
+    expect(assets.requests.length).toBe(1);
+    expect(await t.storage.get(KEY)).toBeNull();
+  });
+
+  test("a download that stalls past the upstream timeout is a 502 and stores nothing", async () => {
+    // Headers and a first chunk arrive, then the body never ends.
+    const github = upstream(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(bytes);
+            },
+          }),
+        ),
+    );
+    const t = githubApp(github, [], { BUNTEN_UPSTREAM_TIMEOUT: "300ms" });
+
+    const r = await t.get(`/github${ASSET}`);
+    expect(r.status).toBe(502);
+    expect(await t.storage.get(KEY)).toBeNull();
+    expect(t.spoolFiles()).toEqual([]);
+  });
+
+  test("the longest uppercase tag and asset names fit in fs storage", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bunten-github-test-"));
+    tempDirs.push(dir);
+    const path = `/oven-sh/bun/releases/download/V${"A".repeat(99)}/${"B".repeat(100)}`;
+    const github = upstream(() => new Response(bytes));
+    const t = makeApp(github.url, {
+      storage: new FsStorage(dir),
+      env: { BUNTEN_ADAPTERS: "github", BUNTEN_GITHUB_REPOS: "oven-sh/bun" },
+    });
+
+    const r1 = await t.get(`/github${path}`);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("x-bunten-cache")).toBe("MISS");
+    const r2 = await t.get(`/github${path}`);
+    expect(r2.headers.get("x-bunten-cache")).toBe("HIT");
+    expect(new Uint8Array(await r2.arrayBuffer())).toEqual(bytes);
+    expect(github.requests.length).toBe(1);
+  });
+
   test("a relative redirect on the upstream host is followed", async () => {
     const MOVED = "/new-owner/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip";
     const github = upstream((_req, path) =>
@@ -346,6 +457,18 @@ describe("github release assets", () => {
 });
 
 describe("adapters without a redirect allowlist", () => {
+  test("npm still follows an upstream redirect to another host", async () => {
+    const doc = JSON.stringify({ name: "is-odd", versions: {} });
+    const mirror = upstream(() => new Response(doc, { headers: { "content-type": "application/json" } }));
+    const registry = upstream(() => new Response(null, { status: 302, headers: { location: `${mirror.url}/is-odd` } }));
+    const t = makeApp(registry.url);
+
+    const r = await t.get("/npm/is-odd");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(doc);
+    expect(mirror.requests.length).toBe(1);
+  });
+
   test("go still follows an upstream redirect to another host", async () => {
     const ZIP = "/golang.org/x/text/@v/v0.14.0.zip";
     const mirror = upstream(() => new Response(bytes));
