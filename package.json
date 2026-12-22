@@ -7,7 +7,7 @@
   "description": "Stateless, read-only pull-through cache for package registries (npm, Go modules), built on Bun",
   "module": "src/main.ts",
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.5.0"
   },
   "scripts": {
     "start": "bun run src/main.ts",
