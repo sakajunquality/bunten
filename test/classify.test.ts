@@ -10,6 +10,13 @@ describe("npm classification", () => {
   test.each([
     ["/is-odd/-/is-odd-3.0.1.tgz", "immutable", "npm/tarballs/is-odd/is-odd-3.0.1.tgz", "/is-odd/-/is-odd-3.0.1.tgz"],
     ["/@types/node/-/node-20.1.0.tgz", "immutable", "npm/tarballs/@types/node/node-20.1.0.tgz", "/@types/node/-/node-20.1.0.tgz"],
+    // The Bun runtime that `bun build --compile` fetches for another platform.
+    [
+      "/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz",
+      "immutable",
+      "npm/tarballs/@oven/bun-linux-x64/bun-linux-x64-1.5.0.tgz",
+      "/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz",
+    ],
     ["/is-odd", "mutable", "npm/meta/full/is-odd", "/is-odd"],
     ["/@types/node", "mutable", "npm/meta/full/@types/node", "/@types%2fnode"],
     ["/@types%2fnode", "mutable", "npm/meta/full/@types/node", "/@types%2fnode"],
@@ -60,11 +67,24 @@ describe("npm classification", () => {
     expect([...keys].sort()).toEqual(["npm/meta/abbreviated/is-odd", "npm/meta/full/is-odd"]);
   });
 
+  // The Accept headers Bun 1.5.0 sends for package metadata: the first when it
+  // resolves a dependency, the second for some optional platform packages and
+  // when `minimumReleaseAge` is set, the third for `bun info`.
+  test.each([
+    ["application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*", "npm/meta/abbreviated/@esbuild/linux-x64"],
+    ["application/json, */*", "npm/meta/full/@esbuild/linux-x64"],
+    ["application/json", "npm/meta/full/@esbuild/linux-x64"],
+  ])("Bun metadata request with Accept %p -> %s", (accept, key) => {
+    const r = classifyNpm("/@esbuild%2flinux-x64", H(accept));
+    expect(r.class === "mutable" && r.key).toBe(key);
+  });
+
   test.each([
     "/",
     "/-/v1/search",
     "/-/user/org.couchdb.user:alice",
     "/-/npm/v1/security/audits/quick",
+    "/-/npm/v1/security/advisories/bulk",
     "/-/whoami",
     "/-/package/is-odd/dist-tags",
     "/-/npm/v1/tokens",
