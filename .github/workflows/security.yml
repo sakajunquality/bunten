@@ -54,13 +54,12 @@ jobs:
           IMAGE_ARCH: ${{ matrix.architecture }}
         run: |
           bunko build . --platform "linux/$IMAGE_ARCH" --push=false --reproducible \
-            --oci-layout "$RUNNER_TEMP/layout" --tarball "$RUNNER_TEMP/image.tar"
-          image=$(docker load -q -i "$RUNNER_TEMP/image.tar" | sed -n 's/^Loaded image: //p')
-          docker tag "$image" bunten.local/security-candidate
+            --oci-layout "$RUNNER_TEMP/layout"
+      # The scans read the OCI layout bunko wrote, not a copy re-exported by a Docker daemon.
       - name: Report all container vulnerability matches
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
         with:
-          image: bunten.local/security-candidate
+          image: oci-dir:${{ runner.temp }}/layout
           fail-build: false
           severity-cutoff: high
           only-fixed: false
@@ -70,7 +69,7 @@ jobs:
       - name: Reject high and critical findings with available fixes
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
         with:
-          image: bunten.local/security-candidate
+          image: oci-dir:${{ runner.temp }}/layout
           fail-build: true
           severity-cutoff: high
           only-fixed: true
