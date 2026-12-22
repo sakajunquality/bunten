@@ -31,6 +31,13 @@ export interface Storage {
    * Used by the "redirect" serve mode.
    */
   presignGet?(key: string, expiresInSec: number): string;
+
+  /**
+   * Optional: load the backend's credentials once and say where they come
+   * from. Called at startup so that a broken identity setup shows in the log
+   * before the first request. Rejects if no credentials can be obtained.
+   */
+  checkCredentials?(): Promise<string>;
 }
 
 /** Defensive key validation shared by backends (adapters should already guarantee this). */

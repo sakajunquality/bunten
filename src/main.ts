@@ -23,6 +23,14 @@ console.log(
     `adapters=${app.adapters.map((a) => `${a.name}->${a.upstream}`).join(",")}`,
 );
 
+// Load the storage credentials once now, so that a broken identity setup shows
+// in the log at startup. bunten keeps running either way: the next request
+// tries again, and a credential service can simply be slow to come up.
+storage.checkCredentials?.().then(
+  (source) => console.log(`[bunten] ${storage.kind} credentials: ${source}`),
+  (e) => console.error(`[bunten] ${storage.kind} credentials could not be loaded: ${e instanceof Error ? e.message : String(e)}`),
+);
+
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     console.log(`[bunten] ${sig} received, shutting down`);

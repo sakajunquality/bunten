@@ -22,14 +22,15 @@ bun test --timeout 15000 test/engine.test.ts -t "pattern"    # one test by name
 bun run start          # listen on :8080 with fs storage in ./data
 ```
 
-Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on an ephemeral port) and a fake S3 endpoint. They never touch the real registries or real S3. Each test app gets its own spool directory; call `cleanupSpoolDirs` in `afterAll`.
+Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on an ephemeral port) and fake S3, GCS and credential endpoints. They never touch the real registries, a real cloud or a real credential service. Each test app gets its own spool directory; call `cleanupSpoolDirs` in `afterAll`.
 
 ## Architecture
 
 - `src/main.ts` starts `Bun.serve`; `src/server.ts` filters methods, serves `/healthz` and `/metrics`, and routes by path prefix (`/npm/`, `/go/`, `/github/`) to an adapter. `src/config.ts` reads `BUNTEN_*` environment variables.
 - `src/adapters/{npm,go,github}.ts` each export an adapter: a fixed upstream and a `classify(path, headers)` function that maps a request to a route. A path that matches no pattern is denied. The `github` adapter is off by default and serves only the repositories in `BUNTEN_GITHUB_REPOS`.
 - `src/core/engine.ts` turns a route into a response. `src/core/` also holds singleflight, the semaphores, the byte-bounded LRU, spool-directory handling, metrics and path validation.
-- `src/storage/{memory,fs,s3}.ts` implement one `Storage` interface (`get`, `putIfAbsent`, optional `presignGet`).
+- `src/storage/{memory,fs,s3,gcs}.ts` implement one `Storage` interface (`get`, `putIfAbsent`, optional `presignGet` and `checkCredentials`).
+- `src/credentials/{aws,gcp}.ts` obtain short-lived storage credentials without an SDK (IRSA, EKS Pod Identity, IMDSv2; Google ADC including Workload Identity Federation and the metadata server). `refresh.ts` caches and renews them. Tests replace `fetch`, the clock and file reads through `CredentialDeps`; they never contact a real credential service.
 
 ### Route classes
 
@@ -46,6 +47,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - Upstream bytes are stored and served unchanged; metadata is not rewritten.
 - An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
 - Only `GET` and `HEAD` are accepted.
+- Storage credentials never appear in logs, error messages or responses. Requests for credentials refuse redirects.
 - Memory per immutable fill stays bounded regardless of object size. Mutable fetches are held in memory and bounded by a size cap and a concurrency limit.
 
 When behavior or configuration changes, update `README.md` (it holds the configuration reference and the "Not implemented yet" list) and, if a trust boundary moves, `SECURITY.md`.
