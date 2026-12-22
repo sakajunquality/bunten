@@ -342,8 +342,8 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_S3_REGION` | – | Region |
 | `BUNTEN_S3_VIRTUAL_HOSTED_STYLE` | `false` | Use virtual-hosted-style URLs |
 | `BUNTEN_GCS_BUCKET` | – | Bucket name, required for `gcs` |
-| `BUNTEN_GCS_PREFIX` | `""` | Object name prefix inside the bucket |
-| `BUNTEN_GCS_ENDPOINT` | `https://storage.googleapis.com` | Base URL of the Cloud Storage XML API; change it only for an emulator |
+| `BUNTEN_GCS_PREFIX` | `""` | Object name prefix inside the bucket, as path segments such as `bunten/` |
+| `BUNTEN_GCS_ENDPOINT` | `https://storage.googleapis.com` | Base URL of the Cloud Storage XML API. It receives the access token, so it must be `https`, or `http` on loopback for an emulator |
 | `BUNTEN_SERVE_MODE` | `stream` | `stream` serves immutable hits through bunten. `redirect` sends a 302 to a presigned URL (S3 only; other backends, including `gcs`, fall back to `stream`) |
 | `BUNTEN_PRESIGN_TTL` | `15m` | Lifetime of presigned URLs |
 | `BUNTEN_MUTABLE_TTL` | `5m` | How long a mutable response stays fresh |
@@ -367,8 +367,10 @@ bunten needs no long-lived key in a cluster. It obtains short-lived credentials
 from the platform, caches them in memory and renews them before they expire.
 There is nothing to configure in bunten itself: it reads the variables that the
 platform or the SDK conventions already define. At startup it loads the
-credentials once and logs where they came from, or why it could not; it keeps
-running either way and tries again on the next request.
+credentials once and logs where they came from, or why it could not. If the
+credential service does not answer, bunten keeps running and tries again on
+the next request. A setting that can never work stops startup instead: no
+usable source, or an invalid region, URI, endpoint, bucket or prefix.
 
 **AWS (`BUNTEN_STORAGE=s3`).** The first source that matches is used:
 
@@ -384,7 +386,11 @@ running either way and tries again on the next request.
 - Web identity calls `sts:AssumeRoleWithWebIdentity` at the regional endpoint
   for `BUNTEN_S3_REGION`, then `AWS_REGION`, then `AWS_DEFAULT_REGION`.
   `AWS_ENDPOINT_URL_STS` overrides the endpoint and `AWS_ROLE_SESSION_NAME` the
-  session name (default `bunten`).
+  session name (default `bunten`). The override receives the identity token,
+  so it must be `https`, or `http` on loopback. The built-in endpoint covers
+  the `aws` and `aws-cn` partitions; set the override for any other.
+- Every source must return a session token and an expiration. An answer
+  without them is refused, because it could never be renewed.
 - A container credentials URI over plain `http` is accepted only for loopback
   and the ECS and EKS Pod Identity addresses.
 - The role needs `s3:GetObject` and `s3:PutObject` on the bucket's objects, and
@@ -411,10 +417,15 @@ Supported credential file types:
 | `authorized_user` | `gcloud auth application-default login` |
 | `impersonated_service_account` | One of the above, then impersonation |
 
-- Grant the identity `roles/storage.objectUser` on the bucket. bunten reads
-  objects, creates them, and relies on a missing object being reported as
-  missing, which needs `storage.objects.list`. It asks for the
-  `devstorage.read_write` scope.
+- Grant the identity `roles/storage.objectViewer` and
+  `roles/storage.objectCreator` on the bucket: read, list and create, without
+  delete or overwrite. bunten never lists objects, but without
+  `storage.objects.list` Cloud Storage may answer "forbidden" instead of "not
+  found" for an object that is not cached yet. It asks for the
+  `devstorage.read_write` scope; on Compute Engine the instance's access
+  scopes still limit the token.
+- Not supported: a quota project (`quota_project_id`,
+  `GOOGLE_CLOUD_QUOTA_PROJECT`), so a Requester Pays bucket does not work.
 - A credential file's `token_url`, `token_uri` and
   `service_account_impersonation_url` must be `https` URLs on `googleapis.com`.
 - Not supported: `external_account` with an AWS, executable or certificate
@@ -483,9 +494,13 @@ hostile:
   does not affect keys.
 - **Write-once storage.** Once stored, an immutable object is never replaced.
 - **Storage credentials stay inside bunten.** They are held in memory, never
-  logged and never sent to a client or to a package upstream. Requests for
-  credentials refuse redirects, and error messages carry a status or an error
-  code, not a token.
+  logged and never sent to a package upstream. Requests for credentials refuse
+  redirects. Error messages carry a status and the service's error code and
+  message, with anything bunten sent removed from them. One exception reaches
+  clients: with `BUNTEN_SERVE_MODE=redirect` the client receives a presigned
+  S3 URL, which with temporary credentials contains the session token and a
+  signature (not the secret key). It grants `GET` on that one object until it
+  expires.
 - **Verified npm tarballs.** An npm tarball is stored only after its hash
   matches the registry's published integrity value. Go modules and GitHub
   release assets are stored unverified.

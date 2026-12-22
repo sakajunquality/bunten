@@ -133,6 +133,25 @@ describe("refreshing credentials", () => {
     expect(state.loads).toBe(2);
   });
 
+  test("an already expired answer is a failed load and does not replace a usable credential", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { clock, state, cache } = setup(3_600_000);
+      await cache.get();
+      clock.now += 57 * 60_000;
+      state.lifetimeMs = -60_000; // the source now answers with a credential that expired a minute ago
+      expect((await cache.get()).id).toBe(1);
+      expect(warn.mock.calls[0]![0]).toContain("already expired");
+      // The broken source is not asked on every call.
+      await cache.get();
+      expect(state.loads).toBe(2);
+      clock.now += 3 * 60_000;
+      await expect(cache.get()).rejects.toThrow(/already expired/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("invalidate forces a new load", async () => {
     const { clock, state, cache } = setup(3_600_000);
     await cache.get();
@@ -245,6 +264,28 @@ describe("AWS web identity (IRSA)", () => {
     expect(err!.message).not.toContain("very-secret-oidc-token");
   });
 
+  test("AWS_ENDPOINT_URL_STS must be https, or http on loopback", async () => {
+    for (const url of ["http://sts-proxy.kube-system.svc/", "ftp://sts.example.com", "https://user:pw@sts.example.com", "nope"]) {
+      expect(() => selectAwsSource(fakeDeps({ ...IRSA_ENV, AWS_ENDPOINT_URL_STS: url }).deps)).toThrow(/AWS_ENDPOINT_URL_STS/);
+    }
+    const t = fakeDeps({ ...IRSA_ENV, AWS_ENDPOINT_URL_STS: "http://127.0.0.1:4566" }, () => new Response(STS_OK), { [IRSA_ENV.AWS_WEB_IDENTITY_TOKEN_FILE]: "tok" });
+    await selectAwsSource(t.deps)!.load();
+    expect(t.calls[0]!.url).toBe("http://127.0.0.1:4566/");
+  });
+
+  test("a token echoed in an STS error is removed from the message", async () => {
+    const t = fakeDeps(
+      IRSA_ENV,
+      (c) => new Response(`<Error><Code>InvalidIdentityToken</Code><Message>bad token ${new URLSearchParams(c.body).get("WebIdentityToken")}</Message></Error>`, { status: 400 }),
+      { [IRSA_ENV.AWS_WEB_IDENTITY_TOKEN_FILE]: "very-secret-oidc-token" },
+    );
+    const err = await selectAwsSource(t.deps)!.load().then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).toBe("sts:AssumeRoleWithWebIdentity failed: 400 InvalidIdentityToken: bad token [redacted]");
+  });
+
   test("a missing or empty token file is an error", async () => {
     await expect(selectAwsSource(fakeDeps(IRSA_ENV).deps)!.load()).rejects.toThrow(/AWS_WEB_IDENTITY_TOKEN_FILE not found/);
     const t = fakeDeps(IRSA_ENV, undefined, { [IRSA_ENV.AWS_WEB_IDENTITY_TOKEN_FILE]: " \n" });
@@ -334,7 +375,12 @@ describe("AWS container credentials (EKS Pod Identity, ECS)", () => {
     const partial = fakeDeps(POD_IDENTITY_ENV, () => json({ AccessKeyId: "ASIA" }), files);
     await expect(selectAwsSource(partial.deps)!.load()).rejects.toThrow(/returned no access key/);
     const badExpiry = fakeDeps(POD_IDENTITY_ENV, () => json({ ...CONTAINER_OK, Expiration: "soon" }), files);
-    await expect(selectAwsSource(badExpiry.deps)!.load()).rejects.toThrow(/invalid expiration/);
+    await expect(selectAwsSource(badExpiry.deps)!.load()).rejects.toThrow(/no valid expiration/);
+    // Temporary credentials always carry both; without an expiration they would never be renewed.
+    const { Expiration: _e, ...noExpiry } = CONTAINER_OK;
+    await expect(selectAwsSource(fakeDeps(POD_IDENTITY_ENV, () => json(noExpiry), files).deps)!.load()).rejects.toThrow(/no valid expiration/);
+    const { Token: _t, ...noToken } = CONTAINER_OK;
+    await expect(selectAwsSource(fakeDeps(POD_IDENTITY_ENV, () => json(noToken), files).deps)!.load()).rejects.toThrow(/no session token/);
   });
 });
 
@@ -402,7 +448,9 @@ describe("Google credential source selection", () => {
     expect(source.name).toBe("metadata");
     expect(await source.load()).toEqual({ token: "ya29.token", expiresAt: T0 + 3_599_000 });
     const call = t.calls[0]!;
-    expect(call.url).toBe("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token");
+    expect(call.url).toBe(
+      `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token?scopes=${encodeURIComponent(GCS_SCOPE)}`,
+    );
     expect(call.headers.get("metadata-flavor")).toBe("Google");
   });
 
@@ -497,6 +545,29 @@ describe("Google Workload Identity Federation (external_account)", () => {
     expect(new URLSearchParams(u.calls[1]!.body).get("subject_token")).toBe("azure-token");
   });
 
+  test("the impersonated token lifetime follows the credential file", async () => {
+    const doc = { ...WIF, service_account_impersonation_url: IMPERSONATION_URL, service_account_impersonation: { token_lifetime_seconds: 600 } };
+    const t = fakeDeps(
+      ADC_ENV,
+      (c) => (c.url === IMPERSONATION_URL ? json({ accessToken: "ya29.short", expireTime: "2026-01-01T00:10:00Z" }) : json({ access_token: "federated", expires_in: 3600 })),
+      { ...adc(doc), "/var/run/secrets/tokens/gcp-ksa/token": "jwt" },
+    );
+    await (await selectGcpSource(t.deps)).load();
+    expect(JSON.parse(t.calls[1]!.body)).toEqual({ scope: [GCS_SCOPE], lifetime: "600s" });
+  });
+
+  test("a subject token echoed in an exchange error is removed from the message", async () => {
+    const t = fakeDeps(ADC_ENV, (c) => json({ error: "invalid_grant", error_description: `cannot parse ${new URLSearchParams(c.body).get("subject_token")}` }, 400), {
+      ...adc(WIF),
+      "/var/run/secrets/tokens/gcp-ksa/token": "very-secret-jwt",
+    });
+    const err = await (await selectGcpSource(t.deps)).load().then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).toBe("security token exchange failed: 400 invalid_grant: cannot parse [redacted]");
+  });
+
   test("client_id and client_secret are sent as basic authentication", async () => {
     const t = fakeDeps(ADC_ENV, () => json(TOKEN_OK), { ...adc({ ...WIF, client_id: "cid", client_secret: "cs" }), "/var/run/secrets/tokens/gcp-ksa/token": "jwt" });
     await (await selectGcpSource(t.deps)).load();
@@ -512,6 +583,9 @@ describe("Google Workload Identity Federation (external_account)", () => {
     [{ credential_source: { executable: { command: "/bin/token" } } }, /unsupported credential_source \(executable\)/],
     [{ credential_source: { file: "/t", format: { type: "xml" } } }, /unsupported credential_source.format.type/],
     [{ credential_source: undefined }, /missing credential_source/],
+    [{ workforce_pool_user_project: "p" }, /workforce pools/],
+    [{ service_account_impersonation: { token_lifetime_seconds: 60 } }, /token_lifetime_seconds must be an integer from 600 to 43200/],
+    [{ service_account_impersonation: { token_lifetime_seconds: "600" } }, /token_lifetime_seconds/],
     [{ audience: undefined }, /missing audience/],
   ])("a credential file with %o is rejected", async (override, message) => {
     const t = fakeDeps(ADC_ENV, undefined, adc({ ...WIF, ...override }));
@@ -723,6 +797,38 @@ describe("gcs storage (against a fake XML API endpoint)", () => {
       server.stop();
       denied.stop();
     }
+  });
+
+  test("a missing bucket is an error, not a miss", async () => {
+    const gone = fakeUpstream(() => new Response("<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist.</Message></Error>", { status: 404 }));
+    const bare = fakeUpstream(() => new Response("x".repeat(100_000), { status: 404 }));
+    try {
+      const st = new GcsStorage({ bucket: "my-bucket", endpoint: gone.url, credentials: tokens(["tok"]).credentials });
+      await expect(st.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 NoSuchBucket");
+      // A 404 without an error code (not Cloud Storage itself) is still a miss; the large body is not read to the end.
+      const st2 = new GcsStorage({ bucket: "my-bucket", endpoint: bare.url, credentials: tokens(["tok"]).credentials });
+      expect(await st2.get("go/m/@v/v1.0.0.zip")).toBeNull();
+    } finally {
+      gone.stop();
+      bare.stop();
+    }
+  });
+
+  test.each(["../other-bucket/", "a/../b/", "./a/", "/abs/", "a//b/", "a?x=1/", "a#b/", "a b/", "a%2e%2e/"])("prefix %p is rejected", (prefix) => {
+    expect(() => new GcsStorage({ bucket: "my-bucket", prefix, credentials: tokens(["tok"]).credentials })).toThrow(/invalid GCS prefix/);
+  });
+
+  test.each(["", "bunten/", "bunten", "team-a/cache_v1/"])("prefix %p is accepted", (prefix) => {
+    expect(new GcsStorage({ bucket: "my-bucket", prefix, credentials: tokens(["tok"]).credentials }).kind).toBe("gcs");
+  });
+
+  test("the endpoint must be https, or http on loopback, because it receives the token", () => {
+    const credentials = tokens(["tok"]).credentials;
+    for (const endpoint of ["http://gcs-emulator.ci.svc:4443", "http://storage.googleapis.com", "ftp://storage.googleapis.com"]) {
+      expect(() => new GcsStorage({ bucket: "my-bucket", endpoint, credentials })).toThrow(/the GCS endpoint must be an https URL/);
+    }
+    expect(new GcsStorage({ bucket: "my-bucket", endpoint: "http://localhost:4443/", credentials }).kind).toBe("gcs");
+    expect(new GcsStorage({ bucket: "my-bucket", endpoint: "https://storage.me-central2.rep.googleapis.com", credentials }).kind).toBe("gcs");
   });
 
   test("an invalid bucket name is rejected", () => {

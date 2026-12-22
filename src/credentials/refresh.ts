@@ -3,7 +3,8 @@
  *
  * A credential is reloaded once it is within `refreshBeforeMs` of its expiry.
  * Concurrent callers share one load. If a reload fails while the current
- * credential is still valid, the current one keeps being used.
+ * credential is still valid, the current one keeps being used. A source that
+ * answers with an already expired credential counts as a failed load.
  */
 
 export interface Expiring {
@@ -49,7 +50,13 @@ export function refreshing<T extends Expiring>(
       }
       if (!inflight) {
         lastAttempt = now();
-        inflight = load()
+        const attempt = (async () => {
+          const v = await load();
+          // Never replace a usable credential with one that is already dead.
+          if (!usable(v)) throw new Error(`${opts.label}: the source returned credentials that have already expired`);
+          return v;
+        })();
+        inflight = attempt
           .then(
             (v) => {
               current = v;
@@ -83,6 +90,38 @@ export function refreshing<T extends Expiring>(
 
 export function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Check an endpoint that credential material is sent to. It must be https;
+ * plain http is accepted only for loopback (an emulator or a local proxy).
+ * Returns the URL without a trailing slash.
+ */
+export function secureUrl(value: string, what: string): string {
+  let u: URL;
+  try {
+    u = new URL(value);
+  } catch {
+    throw new Error(`${what} is not a URL`);
+  }
+  if (u.username !== "" || u.password !== "") throw new Error(`${what} must not carry credentials`);
+  const loopback = u.hostname === "localhost" || u.hostname === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(u.hostname);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) {
+    throw new Error(`${what} must be an https URL, or http on loopback (got ${u.protocol}//${u.host})`);
+  }
+  return value.replace(/\/+$/, "");
+}
+
+/**
+ * Remove secrets from text that comes from a credential service before it goes
+ * into an error message: an endpoint could echo what it was sent.
+ */
+export function redact(text: string, secrets: readonly (string | undefined)[]): string {
+  let out = text;
+  for (const s of secrets) {
+    if (s !== undefined && s.length >= 8) out = out.split(s).join("[redacted]");
+  }
+  return out;
 }
 
 /** What the credential providers need from the outside world (replaced in tests). */

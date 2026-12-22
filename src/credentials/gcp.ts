@@ -16,12 +16,13 @@
  *   - impersonated_service_account: one of the above, then impersonation.
  *
  * Not supported: external_account with an AWS, executable or certificate
- * source, and external_account_authorized_user (workforce pools).
+ * source, workforce pools (workforce_pool_user_project and
+ * external_account_authorized_user), and quota projects (Requester Pays).
  */
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { credentialFetch, readRequired, type CredentialDeps, type Expiring } from "./refresh.ts";
+import { credentialFetch, readRequired, redact, type CredentialDeps, type Expiring } from "./refresh.ts";
 
 export interface AccessToken extends Expiring {
   token: string;
@@ -41,6 +42,9 @@ const STS_TOKEN_URL = "https://sts.googleapis.com/v1/token";
 const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
 /** Read and write objects; no access to bucket IAM policies. */
 export const GCS_SCOPE = "https://www.googleapis.com/auth/devstorage.read_write";
+
+/** Form fields of a token request that must never show up in an error message. */
+const SECRET_FIELDS = ["subject_token", "assertion", "refresh_token", "client_secret"];
 
 type Doc = Record<string, unknown>;
 
@@ -89,7 +93,7 @@ export async function selectGcpSource(deps: CredentialDeps, scope: string = GCS_
   const gcloudDir = env.CLOUDSDK_CONFIG !== undefined && env.CLOUDSDK_CONFIG !== "" ? env.CLOUDSDK_CONFIG : join(env.HOME ?? homedir(), ".config", "gcloud");
   const wellKnown = await deps.readFile(join(gcloudDir, "application_default_credentials.json"));
   if (wellKnown !== null && wellKnown.trim() !== "") return fromFile(deps, wellKnown, "application_default_credentials.json", scope);
-  return metadata(deps);
+  return metadata(deps, scope);
 }
 
 function fromFile(deps: CredentialDeps, text: string, what: string, scope: string): GcpTokenSource {
@@ -139,12 +143,16 @@ async function tokenRequest(
     },
     TIMEOUT_MS,
   );
-  const doc = await readJson(res, what);
+  const doc = await readJson(res, what, SECRET_FIELDS.map((f) => form[f]).filter((v) => v !== undefined));
   return accessToken(doc.access_token, doc.expires_in, deps.now(), what);
 }
 
-/** Parse a JSON answer, or throw with the endpoint's error code (never the whole body). */
-async function readJson(res: Response, what: string): Promise<Doc> {
+/**
+ * Parse a JSON answer, or throw with the endpoint's error code and message
+ * (never the whole body). `sent` are the values of the request, removed from
+ * the message in case the endpoint echoes them.
+ */
+async function readJson(res: Response, what: string, sent: readonly string[] = []): Promise<Doc> {
   let doc: unknown = null;
   try {
     doc = await res.json();
@@ -158,7 +166,7 @@ async function readJson(res: Response, what: string): Promise<Doc> {
       const parts = isDoc(err) ? [err.status, err.message] : [err, doc.error_description];
       detail = parts.filter((p) => typeof p === "string").join(": ");
     }
-    throw new Error(`${what} failed: ${res.status} ${detail.slice(0, 300)}`.trim());
+    throw new Error(`${what} failed: ${res.status} ${redact(detail, sent).slice(0, 300)}`.trim());
   }
   if (!isDoc(doc)) throw new Error(`${what} returned a body that is not a JSON object`);
   return doc;
@@ -172,19 +180,26 @@ function accessToken(token: unknown, expiresIn: unknown, now: number, what: stri
 }
 
 /** Exchange `source`'s token for one of a service account (iamcredentials generateAccessToken). */
-async function impersonate(deps: CredentialDeps, url: string, sourceToken: string, scope: string, delegates?: string[]): Promise<AccessToken> {
+async function impersonate(
+  deps: CredentialDeps,
+  url: string,
+  sourceToken: string,
+  scope: string,
+  opts: { delegates?: string[]; lifetimeSec?: number } = {},
+): Promise<AccessToken> {
   const what = "service account impersonation";
+  const { delegates } = opts;
   const res = await credentialFetch(
     deps,
     url,
     {
       method: "POST",
       headers: { authorization: `Bearer ${sourceToken}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ scope: [scope], lifetime: "3600s", ...(delegates && delegates.length > 0 ? { delegates } : {}) }),
+      body: JSON.stringify({ scope: [scope], lifetime: `${opts.lifetimeSec ?? 3600}s`, ...(delegates && delegates.length > 0 ? { delegates } : {}) }),
     },
     TIMEOUT_MS,
   );
-  const doc = await readJson(res, what);
+  const doc = await readJson(res, what, [sourceToken]);
   const token = doc.accessToken;
   const expiresAt = typeof doc.expireTime === "string" ? Date.parse(doc.expireTime) : Number.NaN;
   if (typeof token !== "string" || token === "" || Number.isNaN(expiresAt)) throw new Error(`${what} returned no access token`);
@@ -193,10 +208,11 @@ async function impersonate(deps: CredentialDeps, url: string, sourceToken: strin
 
 // ---------------------------------------------------------- metadata server
 
-function metadata(deps: CredentialDeps): GcpTokenSource {
+function metadata(deps: CredentialDeps, scope: string): GcpTokenSource {
   const host = deps.env.GCE_METADATA_HOST !== undefined && deps.env.GCE_METADATA_HOST !== "" ? deps.env.GCE_METADATA_HOST : "metadata.google.internal";
   if (!/^[A-Za-z0-9.-]+(:\d+)?$|^\[[0-9A-Fa-f:.]+\](:\d+)?$/.test(host)) throw new Error("GCE_METADATA_HOST is not a host or host:port");
-  const url = `http://${host}/computeMetadata/v1/instance/service-accounts/default/token`;
+  // The scope is a request: on Compute Engine the instance's access scopes still cap the token.
+  const url = `http://${host}/computeMetadata/v1/instance/service-accounts/default/token?scopes=${encodeURIComponent(scope)}`;
   return {
     name: "metadata",
     async load() {
@@ -335,6 +351,18 @@ function externalAccount(deps: CredentialDeps, doc: Doc, what: string, scope: st
   const readSubjectToken = subjectTokenReader(deps, doc.credential_source, what);
   const clientId = optStr(doc, "client_id", what);
   const clientSecret = optStr(doc, "client_secret", what);
+  if (doc.workforce_pool_user_project !== undefined) throw new Error(`${what}: workforce pools (workforce_pool_user_project) are not supported`);
+  // The file may ask for a shorter (or longer) impersonated token than the default hour.
+  let lifetimeSec: number | undefined;
+  if (doc.service_account_impersonation !== undefined) {
+    const lifetime = isDoc(doc.service_account_impersonation) ? doc.service_account_impersonation.token_lifetime_seconds : null;
+    if (lifetime !== undefined) {
+      if (typeof lifetime !== "number" || !Number.isInteger(lifetime) || lifetime < 600 || lifetime > 43_200) {
+        throw new Error(`${what}: service_account_impersonation.token_lifetime_seconds must be an integer from 600 to 43200`);
+      }
+      lifetimeSec = lifetime;
+    }
+  }
 
   return {
     name: impersonationUrl ? "external_account+impersonation" : "external_account",
@@ -353,7 +381,7 @@ function externalAccount(deps: CredentialDeps, doc: Doc, what: string, scope: st
           ? { authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}` }
           : {};
       const federated = await tokenRequest(deps, tokenUrl, form, "security token exchange", headers);
-      return impersonationUrl ? impersonate(deps, impersonationUrl, federated.token, scope) : federated;
+      return impersonationUrl ? impersonate(deps, impersonationUrl, federated.token, scope, { lifetimeSec }) : federated;
     },
   };
 }
@@ -369,7 +397,7 @@ function impersonatedServiceAccount(deps: CredentialDeps, doc: Doc, what: string
   return {
     name: `impersonated_service_account(${source.name})`,
     async load() {
-      return impersonate(deps, url, (await source.load()).token, scope, delegates);
+      return impersonate(deps, url, (await source.load()).token, scope, { delegates });
     },
   };
 }

@@ -47,7 +47,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - Upstream bytes are stored and served unchanged; metadata is not rewritten.
 - An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
 - Only `GET` and `HEAD` are accepted.
-- Storage credentials never appear in logs, error messages or responses. Requests for credentials refuse redirects.
+- Storage credentials never appear in logs or error messages, and reach a client only as a presigned URL in `redirect` serve mode. Requests for credentials refuse redirects. An endpoint that credential material is sent to must be https (or loopback).
 - Memory per immutable fill stays bounded regardless of object size. Mutable fetches are held in memory and bounded by a size cap and a concurrency limit.
 
 When behavior or configuration changes, update `README.md` (it holds the configuration reference and the "Not implemented yet" list) and, if a trust boundary moves, `SECURITY.md`.

@@ -11,11 +11,15 @@
  *      AWS_CONTAINER_CREDENTIALS_FULL_URI): EKS Pod Identity and ECS task roles;
  *   4. the EC2 instance metadata service, IMDSv2 only.
  *
+ * Every source must answer with a session token and an expiration: these are
+ * temporary credentials, and one without an expiration would never be renewed.
+ *
  * Not supported: shared config and credentials files, profiles, SSO,
- * credential_process, and IMDSv1.
+ * credential_process, and IMDSv1. The regional STS endpoint is built for the
+ * `aws` and `aws-cn` partitions; set AWS_ENDPOINT_URL_STS for any other.
  */
 
-import { credentialFetch, readRequired, type CredentialDeps, type Expiring } from "./refresh.ts";
+import { credentialFetch, readRequired, redact, secureUrl, type CredentialDeps, type Expiring } from "./refresh.ts";
 
 export interface AwsCredentials extends Expiring {
   accessKeyId: string;
@@ -61,7 +65,8 @@ export function selectAwsSource(deps: CredentialDeps, opts: { region?: string } 
 // ------------------------------------------------------------- web identity
 
 function stsEndpoint(env: CredentialDeps["env"], region: string | undefined): string {
-  if (set(env.AWS_ENDPOINT_URL_STS)) return env.AWS_ENDPOINT_URL_STS.replace(/\/+$/, "");
+  // The web identity token is posted to this endpoint.
+  if (set(env.AWS_ENDPOINT_URL_STS)) return secureUrl(env.AWS_ENDPOINT_URL_STS, "AWS_ENDPOINT_URL_STS");
   const r = [region, env.AWS_REGION, env.AWS_DEFAULT_REGION].find(set);
   if (r === undefined) return "https://sts.amazonaws.com";
   if (!/^[a-z0-9-]+$/.test(r)) throw new Error(`invalid AWS region: ${JSON.stringify(r)}`);
@@ -101,9 +106,8 @@ function webIdentity(deps: CredentialDeps, region: string | undefined): AwsCrede
       );
       const xml = await res.text();
       if (!res.ok) {
-        // An STS error body carries a code and a message, never a credential.
         const detail = [xmlField(xml, "Code"), xmlField(xml, "Message")].filter(Boolean).join(": ");
-        throw new Error(`sts:AssumeRoleWithWebIdentity failed: ${res.status} ${detail.slice(0, 300)}`);
+        throw new Error(`sts:AssumeRoleWithWebIdentity failed: ${res.status} ${redact(detail, [token]).slice(0, 300)}`);
       }
       return parse(
         {
@@ -229,13 +233,8 @@ function parse(doc: unknown, what: string): AwsCredentials {
   if (typeof accessKeyId !== "string" || accessKeyId === "" || typeof secretAccessKey !== "string" || secretAccessKey === "") {
     throw new Error(`${what} returned no access key`);
   }
-  if (sessionToken !== undefined && sessionToken !== null && typeof sessionToken !== "string") {
-    throw new Error(`${what} returned an invalid session token`);
-  }
-  let expiresAt: number | null = null;
-  if (expiration !== undefined && expiration !== null) {
-    expiresAt = typeof expiration === "string" ? Date.parse(expiration) : Number.NaN;
-    if (Number.isNaN(expiresAt)) throw new Error(`${what} returned an invalid expiration`);
-  }
-  return { accessKeyId, secretAccessKey, sessionToken: sessionToken || undefined, expiresAt };
+  if (typeof sessionToken !== "string" || sessionToken === "") throw new Error(`${what} returned no session token`);
+  const expiresAt = typeof expiration === "string" ? Date.parse(expiration) : Number.NaN;
+  if (Number.isNaN(expiresAt)) throw new Error(`${what} returned no valid expiration`);
+  return { accessKeyId, secretAccessKey, sessionToken, expiresAt };
 }
