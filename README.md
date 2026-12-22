@@ -132,6 +132,25 @@ packuments, which is cheap inside a cluster.
 bun run src/main.ts          # listens on :8080, fs storage in ./data
 ```
 
+**Container image**
+
+Each release is published to GitHub Container Registry for `linux/amd64` and
+`linux/arm64` as `ghcr.io/sakajunquality/bunten:vX.Y.Z`. There is no `latest`
+tag, and a published version tag is never replaced.
+
+```sh
+docker run --rm -p 8080:8080 -v bunten-data:/data ghcr.io/sakajunquality/bunten:vX.Y.Z
+```
+
+The image runs as an unprivileged user, stores objects in `/data` and spools
+downloads in `/spool`. Every image carries a build provenance attestation:
+
+```sh
+gh attestation verify oci://ghcr.io/sakajunquality/bunten:vX.Y.Z \
+  --repo sakajunquality/bunten \
+  --signer-workflow sakajunquality/bunten/.github/workflows/container.yml
+```
+
 **pnpm / npm**
 
 ```sh
@@ -293,6 +312,10 @@ src/
   storage/             memory, fs, s3 backends behind one interface
 test/                  bun test suites
 ```
+
+To release, set `version` in `package.json`, merge that to `main`, and push
+the matching tag (`v` + the version). `.github/workflows/container.yml` then
+builds, checks, attests and publishes the image.
 
 To add an ecosystem, write an `Adapter` with a `name`, a fixed `upstream`, a
 `negativeTtlMs` and a `classify(path, headers) → Route` function. Then register

@@ -51,4 +51,4 @@ When behavior or configuration changes, update `README.md` (it holds the configu
 
 ## CI and dependencies
 
-`.github/workflows/ci.yml` runs `bun run check` on Linux and macOS and builds and starts the container. `.github/workflows/security.yml` runs `bun audit` and scans the container. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates.
+`.github/workflows/ci.yml` runs `bun run check` on Linux and macOS and builds and starts the container. `.github/workflows/security.yml` runs `bun audit` and scans the container. `.github/workflows/container.yml` runs on a `v*` tag that matches `package.json`'s version and is on `main`: it builds the multi-platform image once, pushes it by digest, starts it on both platforms, attests it, and only then adds the version tag in `ghcr.io`. It never replaces a published tag and publishes no `latest`. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates.
