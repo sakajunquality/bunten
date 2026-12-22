@@ -40,6 +40,7 @@ import { QueueFullError, Semaphore } from "./semaphore.ts";
 import { SingleFlight } from "./singleflight.ts";
 import { ensureSpoolDir } from "./spool.ts";
 import type { Adapter, CachedResponse, DigestAlgorithm, ExpectedDigest, Route, UpstreamRequest, VerifyContext } from "./types.ts";
+import pkg from "../../package.json" with { type: "json" };
 
 export interface EngineOptions {
   storage: Storage;
@@ -86,7 +87,7 @@ type ResponseBody = Blob | ReadableStream<Uint8Array> | Uint8Array;
 
 /** Upstream response headers kept for mutable responses. */
 const MUTABLE_HEADERS = ["content-type", "last-modified", "cache-control"];
-const USER_AGENT = "bunten/0.0.0 (+pull-through cache)";
+const USER_AGENT = `bunten/${pkg.version} (+pull-through cache)`;
 const NEGATIVE_CACHE_BYTES = 4 * 1024 * 1024;
 const RETRY_AFTER_SEC = "1";
 
