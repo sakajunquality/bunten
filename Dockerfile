@@ -6,6 +6,10 @@ LABEL org.opencontainers.image.source="https://github.com/sakajunquality/bunten"
       org.opencontainers.image.description="Stateless, read-only pull-through cache for package registries" \
       org.opencontainers.image.licenses="MIT"
 
+# The pinned base lags behind Alpine's security fixes, so take the current
+# packages at build time (the security workflow rejects fixable high findings).
+RUN apk upgrade --no-cache
+
 WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY src ./src
