@@ -1,5 +1,5 @@
 /**
- * npm registry adapter (clients: pnpm, npm, yarn).
+ * npm registry adapter (clients: npm, pnpm, Bun; yarn is unchecked).
  *
  * Route table (path after "/npm"):
  *   /<name>/-/<file>.tgz, /@scope/<name>/-/<file>.tgz  -> immutable (+ integrity verify)

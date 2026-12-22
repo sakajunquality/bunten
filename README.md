@@ -9,7 +9,7 @@ Supported ecosystems:
 
 | Prefix  | Upstream (fixed per adapter)  | Clients            |
 | ------- | ----------------------------- | ------------------ |
-| `/npm/` | `https://registry.npmjs.org`  | npm, pnpm          |
+| `/npm/` | `https://registry.npmjs.org`  | npm, pnpm, Bun     |
 | `/go/`  | `https://proxy.golang.org`    | `go` (GOPROXY)     |
 
 It runs on Bun with TypeScript and has no runtime dependencies.
@@ -173,6 +173,37 @@ pnpm install
 >   straight to `registry.npmjs.org` and only metadata comes through bunten.
 >   pnpm then records those URLs in the lockfile it writes. Seen with pnpm
 >   10.1.
+> - **Bun with a lockfile** builds tarball URLs from the configured registry.
+>   Tarballs come through bunten. Tested with Bun 1.5.0 and
+>   `--frozen-lockfile`.
+> - **Bun resolving a package that is not in the lockfile** (no lockfile,
+>   `bun add`, `bunx`) uses `dist.tarball` as served, so that tarball goes
+>   straight to `registry.npmjs.org`. `bun.lock` records no registry URL
+>   either way, so a lockfile written through bunten works without it. Seen
+>   with Bun 1.5.0.
+
+**Bun**
+
+```sh
+export BUN_CONFIG_REGISTRY=http://bunten.ci.svc:8080/npm/
+bun install --frozen-lockfile
+```
+
+Bun uses the npm adapter; there is no separate prefix. `npm_config_registry`,
+`registry` in `.npmrc` and `[install] registry` in `bunfig.toml` work as well.
+Tested with Bun 1.5.0:
+
+- `bun update`, `bun outdated`, `bun info` and `minimumReleaseAge` work. For
+  `minimumReleaseAge` Bun asks for the full metadata, which bunten serves.
+- `bun audit` fails with 405: it sends a `POST`, and bunten accepts only `GET`
+  and `HEAD`. Run it without the bunten registry setting.
+- `bun build --compile --target=<other platform>` downloads the target runtime
+  without using the configured registry. To fetch it through bunten, set
+  `BUN_COMPILE_TARGET_TARBALL_URL`, for example to
+  `http://bunten.ci.svc:8080/npm/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz`.
+  bunten verifies it like any other tarball.
+- Downloads that do not use the npm registry are out of scope, for example the
+  Bun release that `setup-bun` fetches from GitHub.
 
 **Go**
 
@@ -325,10 +356,10 @@ it in `src/server.ts`.
 
 ## Not implemented yet
 
-- **pnpm tarballs bypass bunten when there is no lockfile.** Metadata is not
-  rewritten, so pnpm resolving from scratch fetches tarballs directly from
-  `registry.npmjs.org`. Installs from a lockfile go through bunten. See
-  [Usage](#usage).
+- **pnpm and Bun tarballs bypass bunten when there is no lockfile.** Metadata
+  is not rewritten, so pnpm or Bun resolving from scratch fetches tarballs
+  directly from `registry.npmjs.org`. Installs from a lockfile go through
+  bunten. See [Usage](#usage).
 - **No progressive serving on a cold miss.** The client receives nothing until
   the full download is hashed and stored. This is deliberate.
 - **Fills always read back from storage.** With S3, that is one extra round
