@@ -1,11 +1,19 @@
 name: Container
 
-# A version tag publishes ghcr.io/<owner>/bunten:<tag>. The image is built once,
-# pushed by digest, started on both platforms, attested, and only then given the
-# version tag. A published version tag is never replaced.
+# A version tag publishes ghcr.io/<owner>/bunten:<tag>. The image is built once
+# from the tagged source, pushed by digest, started on both platforms, attested,
+# and only then given the version tag. A published version tag is never replaced.
+#
+# A manual run from main publishes an existing tag. Git tags cannot be moved, so
+# this is how a tag is published after a fix to this workflow.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing release tag to publish, for example v0.1.0
+        required: true
 
 permissions:
   contents: read
@@ -25,10 +33,15 @@ jobs:
       attestations: write
     env:
       IMAGE_REPOSITORY: ghcr.io/${{ github.repository }}
-      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ inputs.version || github.ref_name }}
     steps:
+      - name: Accept only a release tag, and a manual run only from main
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then test "$GITHUB_REF" = refs/heads/main; fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: refs/tags/${{ inputs.version || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -37,7 +50,9 @@ jobs:
       - name: Validate the release tag
         id: release
         run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           git merge-base --is-ancestor HEAD origin/main
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           bun -e '
             import p from "./package.json";
             import { appendFileSync } from "node:fs";
@@ -70,7 +85,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             BUNTEN_VERSION=${{ steps.release.outputs.version }}
-            BUNTEN_REVISION=${{ github.sha }}
+            BUNTEN_REVISION=${{ steps.release.outputs.revision }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
@@ -79,8 +94,8 @@ jobs:
           CANDIDATE: ghcr.io/${{ github.repository }}@${{ steps.image.outputs.digest }}
         run: |
           for arch in amd64 arm64; do
+            case "$arch" in amd64) machine=x86_64 ;; arm64) machine=aarch64 ;; esac
             docker pull --platform "linux/$arch" "$CANDIDATE"
-            test "$(docker image inspect --format '{{.Architecture}}' "$CANDIDATE")" = "$arch"
             docker run -d --platform "linux/$arch" --name "bunten-$arch" -p 127.0.0.1:8080:8080 "$CANDIDATE"
             ok=0
             for _ in $(seq 1 60); do
@@ -88,6 +103,9 @@ jobs:
               sleep 1
             done
             if [ "$ok" != 1 ]; then docker logs "bunten-$arch"; exit 1; fi
+            # Ask the running container, not the image store, which platform it is.
+            actual=$(docker exec "bunten-$arch" uname -m)
+            if [ "$actual" != "$machine" ]; then echo "Expected $machine, got $actual" >&2; exit 1; fi
             docker rm -f "bunten-$arch"
             # Classic Docker image stores cannot retain both platforms under one index digest.
             docker image rm "$CANDIDATE"

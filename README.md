@@ -315,7 +315,9 @@ test/                  bun test suites
 
 To release, set `version` in `package.json`, merge that to `main`, and push
 the matching tag (`v` + the version). `.github/workflows/container.yml` then
-builds, checks, attests and publishes the image.
+builds, checks, attests and publishes the image. If that run fails because of
+the workflow itself, fix it on `main` and run the workflow manually with the
+existing tag; tags are never moved.
 
 To add an ecosystem, write an `Adapter` with a `name`, a fixed `upstream`, a
 `negativeTtlMs` and a `classify(path, headers) → Route` function. Then register
