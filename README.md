@@ -156,7 +156,9 @@ image has no shell, no package manager and no separate `bun` command.
   filesystem, mount an `emptyDir` or tmpfs at `/tmp`.
 
 Images up to `v0.1.0` were built from a Dockerfile on Alpine: they run as uid
-1000 and use `/data` and `/spool`.
+1000 and use `/data` and `/spool`. Do not reuse a volume from those images: it
+is owned by uid 1000, so the new image cannot write to it and cache fills
+answer `502`. Start with a new, empty volume; the cache refills from upstream.
 
 Every image carries a build provenance attestation:
 
