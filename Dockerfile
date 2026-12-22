@@ -1,0 +1,26 @@
+# bunten has no runtime dependencies, so there is no install step:
+# the image is the Bun runtime plus the TypeScript sources.
+FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
+LABEL org.opencontainers.image.source="https://github.com/sakajunquality/bunten" \
+      org.opencontainers.image.title="bunten" \
+      org.opencontainers.image.description="Stateless, read-only pull-through cache for package registries" \
+      org.opencontainers.image.licenses="MIT"
+
+WORKDIR /app
+COPY package.json tsconfig.json ./
+COPY src ./src
+
+# Local fs storage defaults to /data (mount a volume, or use BUNTEN_STORAGE=s3).
+# Immutable misses are spooled to /spool; worst-case use is
+# BUNTEN_MAX_CONCURRENT_FILLS x BUNTEN_MAX_OBJECT_BYTES (mount e.g. an emptyDir).
+RUN mkdir -p /data /spool && chown bun:bun /data /spool
+ENV NODE_ENV=production \
+    BUNTEN_PORT=8080 \
+    BUNTEN_FS_ROOT=/data \
+    BUNTEN_SPOOL_DIR=/spool
+
+# Run as the unprivileged "bun" user shipped with the official image.
+USER bun
+EXPOSE 8080
+
+CMD ["bun", "run", "src/main.ts"]

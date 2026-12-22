@@ -1,0 +1,156 @@
+/**
+ * Configuration from environment variables. Every setting has a default, so
+ * `bun run src/main.ts` works with no configuration (fs storage in ./data).
+ */
+
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export interface AdapterConfig {
+  enabled: boolean;
+  /** Fixed upstream base URL. Requests can never choose a different host. */
+  upstream: string;
+  negativeTtlMs: number;
+}
+
+export interface Config {
+  host: string;
+  port: number;
+  storage: {
+    kind: "memory" | "fs" | "s3";
+    fsRoot: string;
+    s3: {
+      bucket?: string;
+      prefix: string;
+      endpoint?: string;
+      region?: string;
+      virtualHostedStyle: boolean;
+    };
+  };
+  /** How immutable hits are served: proxied through bunten, or 302 to a presigned URL. */
+  serveMode: "stream" | "redirect";
+  presignTtlSec: number;
+  /** Freshness window for mutable responses in the in-memory LRU. */
+  mutableTtlMs: number;
+  /** Total byte budget of the in-memory mutable LRU. */
+  mutableCacheBytes: number;
+  /** Largest single mutable response kept in the LRU (larger ones are served, not cached). */
+  mutableMaxEntryBytes: number;
+  /** Largest mutable upstream body fetched at all (mutable bodies are held in memory). */
+  mutableMaxFetchBytes: number;
+  /** Concurrent mutable upstream fetches, and how many may wait for a slot. */
+  maxConcurrentMutableFetches: number;
+  mutableFetchQueue: number;
+  /** Largest immutable upstream body accepted (streamed to the spool dir, not memory). */
+  maxObjectBytes: number;
+  /** Concurrent immutable fills (upstream downloads), and how many may wait for a slot. */
+  maxConcurrentFills: number;
+  fillQueue: number;
+  /** Where immutable downloads are spooled. Worst case: maxConcurrentFills × maxObjectBytes. */
+  spoolDir: string;
+  upstreamTimeoutMs: number;
+  npm: AdapterConfig;
+  go: AdapterConfig;
+}
+
+type Env = Record<string, string | undefined>;
+
+export function parseDuration(s: string): number {
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s.trim());
+  if (!m) throw new Error(`invalid duration: ${JSON.stringify(s)} (use e.g. 500ms, 30s, 5m, 1h)`);
+  const n = Number(m[1]);
+  const unit = m[2] ?? "ms";
+  const mult = unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : unit === "s" ? 1000 : 1;
+  return Math.round(n * mult);
+}
+
+export function parseBytes(s: string): number {
+  const m = /^(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)?$/i.exec(s.trim());
+  if (!m) throw new Error(`invalid size: ${JSON.stringify(s)} (use e.g. 1048576, 256MiB, 1GiB)`);
+  const n = Number(m[1]);
+  const unit = (m[2] ?? "B").toLowerCase();
+  const mult: Record<string, number> = {
+    b: 1,
+    kb: 1e3,
+    kib: 1024,
+    mb: 1e6,
+    mib: 1024 ** 2,
+    gb: 1e9,
+    gib: 1024 ** 3,
+  };
+  return Math.round(n * (mult[unit] ?? 1));
+}
+
+function positiveInt(name: string, s: string, min: number): number {
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min} (got ${s})`);
+  return n;
+}
+
+function upstreamUrl(s: string): string {
+  const u = new URL(s);
+  if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error(`upstream must be http(s): ${s}`);
+  return s.replace(/\/+$/, "");
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const get = (k: string, d: string) => {
+    const v = env[k];
+    return v === undefined || v === "" ? d : v;
+  };
+  const opt = (k: string) => (env[k] ? env[k] : undefined);
+  const adapters = new Set(
+    get("BUNTEN_ADAPTERS", "npm,go")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+
+  const storageKind = get("BUNTEN_STORAGE", "fs");
+  if (storageKind !== "memory" && storageKind !== "fs" && storageKind !== "s3") {
+    throw new Error(`BUNTEN_STORAGE must be memory, fs or s3 (got ${storageKind})`);
+  }
+  const serveMode = get("BUNTEN_SERVE_MODE", "stream");
+  if (serveMode !== "stream" && serveMode !== "redirect") {
+    throw new Error(`BUNTEN_SERVE_MODE must be stream or redirect (got ${serveMode})`);
+  }
+
+  return {
+    host: get("BUNTEN_HOST", "0.0.0.0"),
+    port: Number(get("BUNTEN_PORT", "8080")),
+    storage: {
+      kind: storageKind,
+      fsRoot: get("BUNTEN_FS_ROOT", "./data"),
+      s3: {
+        bucket: opt("BUNTEN_S3_BUCKET"),
+        prefix: get("BUNTEN_S3_PREFIX", ""),
+        endpoint: opt("BUNTEN_S3_ENDPOINT"),
+        region: opt("BUNTEN_S3_REGION"),
+        virtualHostedStyle: get("BUNTEN_S3_VIRTUAL_HOSTED_STYLE", "false") === "true",
+      },
+    },
+    serveMode,
+    presignTtlSec: Math.round(parseDuration(get("BUNTEN_PRESIGN_TTL", "15m")) / 1000),
+    mutableTtlMs: parseDuration(get("BUNTEN_MUTABLE_TTL", "5m")),
+    mutableCacheBytes: parseBytes(get("BUNTEN_MUTABLE_CACHE_BYTES", "256MiB")),
+    mutableMaxEntryBytes: parseBytes(get("BUNTEN_MUTABLE_MAX_ENTRY_BYTES", "32MiB")),
+    mutableMaxFetchBytes: parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB")),
+    maxConcurrentMutableFetches: positiveInt("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", get("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", "16"), 1),
+    mutableFetchQueue: positiveInt("BUNTEN_MUTABLE_FETCH_QUEUE", get("BUNTEN_MUTABLE_FETCH_QUEUE", "1024"), 0),
+    maxObjectBytes: parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB")),
+    maxConcurrentFills: positiveInt("BUNTEN_MAX_CONCURRENT_FILLS", get("BUNTEN_MAX_CONCURRENT_FILLS", "16"), 1),
+    fillQueue: positiveInt("BUNTEN_FILL_QUEUE", get("BUNTEN_FILL_QUEUE", "256"), 0),
+    spoolDir: get("BUNTEN_SPOOL_DIR", join(tmpdir(), "bunten-spool")),
+    upstreamTimeoutMs: parseDuration(get("BUNTEN_UPSTREAM_TIMEOUT", "60s")),
+    npm: {
+      enabled: adapters.has("npm"),
+      upstream: upstreamUrl(get("BUNTEN_NPM_UPSTREAM", "https://registry.npmjs.org")),
+      negativeTtlMs: parseDuration(get("BUNTEN_NPM_NEGATIVE_TTL", "0")),
+    },
+    go: {
+      enabled: adapters.has("go"),
+      upstream: upstreamUrl(get("BUNTEN_GO_UPSTREAM", "https://proxy.golang.org")),
+      negativeTtlMs: parseDuration(get("BUNTEN_GO_NEGATIVE_TTL", "1m")),
+    },
+  };
+}

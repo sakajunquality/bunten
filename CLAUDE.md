@@ -1,0 +1,54 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What bunten is
+
+bunten is a stateless, read-only, pull-through cache for package registries (npm and Go modules), written in TypeScript for Bun. It is meant to run inside a CI cluster so runners stop re-downloading the same packages through a NAT gateway. It has no runtime dependencies; `typescript` and `@types/bun` are the only dev dependencies.
+
+Clients are CI runners that execute untrusted pull-request code, so treat every request as adversarial. `SECURITY.md` states the trust boundaries.
+
+Write all documentation and code comments in English (see `AGENTS.md`).
+
+## Commands
+
+```sh
+bun install --frozen-lockfile --ignore-scripts   # always frozen, never run install scripts
+bun run check          # typecheck + tests (what CI runs)
+bun run typecheck      # tsc --noEmit (strict, noUncheckedIndexedAccess, verbatimModuleSyntax)
+bun run test           # bun test --timeout 15000
+bun test --timeout 15000 test/engine.test.ts                 # one file
+bun test --timeout 15000 test/engine.test.ts -t "pattern"    # one test by name
+bun run start          # listen on :8080 with fs storage in ./data
+```
+
+Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on an ephemeral port) and a fake S3 endpoint. They never touch the real registries or real S3. Each test app gets its own spool directory; call `cleanupSpoolDirs` in `afterAll`.
+
+## Architecture
+
+- `src/main.ts` starts `Bun.serve`; `src/server.ts` filters methods, serves `/healthz` and `/metrics`, and routes by path prefix (`/npm/`, `/go/`) to an adapter. `src/config.ts` reads `BUNTEN_*` environment variables.
+- `src/adapters/{npm,go}.ts` each export an adapter: a fixed upstream and a `classify(path, headers)` function that maps a request to a route. A path that matches no pattern is denied.
+- `src/core/engine.ts` turns a route into a response. `src/core/` also holds singleflight, the semaphores, the byte-bounded LRU, spool-directory handling, metrics and path validation.
+- `src/storage/{memory,fs,s3}.ts` implement one `Storage` interface (`get`, `putIfAbsent`, optional `presignGet`).
+
+### Route classes
+
+- `immutable`: stored write-once in object storage. On a miss the body is streamed to a spool file while it is hashed, checked against the adapter's expected digest (npm tarballs only), put-if-absent into storage, and then served by reading it back from storage.
+- `mutable`: kept in a per-process LRU with a short TTL; the expired copy is served if upstream fails.
+- `passthrough`: relayed uncached (no route uses it yet).
+- `deny`: everything else.
+
+### Invariants that shape changes
+
+- The upstream host comes from configuration, never from the request. No client header is forwarded upstream.
+- Cache keys are built from validated, normalized route components, never from raw client headers.
+- Upstream bytes are stored and served unchanged; metadata is not rewritten.
+- An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
+- Only `GET` and `HEAD` are accepted.
+- Memory per immutable fill stays bounded regardless of object size. Mutable fetches are held in memory and bounded by a size cap and a concurrency limit.
+
+When behavior or configuration changes, update `README.md` (it holds the configuration reference and the "Not implemented yet" list) and, if a trust boundary moves, `SECURITY.md`.
+
+## CI and dependencies
+
+`.github/workflows/ci.yml` runs `bun run check` on Linux and macOS and builds and starts the container. `.github/workflows/security.yml` runs `bun audit` and scans the container. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates.

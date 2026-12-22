@@ -1,0 +1,33 @@
+# Security policy
+
+bunten is an early skeleton and has not been run in production. Security fixes target the latest development revision; there are no releases or backports yet.
+
+## Report a vulnerability
+
+Use [GitHub private vulnerability reporting](https://github.com/sakajunquality/bunten/security/advisories/new) when the reporting form is available. Include the affected revision, reproduction steps, the trust boundary you expected, and a minimal example with credentials removed. Do not include real tokens, private keys, or customer data.
+
+If the private reporting form is unavailable, open an issue asking the maintainer to enable a private reporting channel, without vulnerability details or exploit material. Do not disclose the vulnerability in a public issue or pull request. Response times are best effort.
+
+## Trust boundaries
+
+bunten is meant to serve CI runners that execute untrusted code, so its clients are treated as adversarial. The intended guarantees are:
+
+- Clients can only read. Only `GET` and `HEAD` are accepted, and every path must match an adapter's route table.
+- The upstream host is fixed per adapter in configuration and is never derived from a request. No client header is forwarded upstream.
+- Objects in storage are written once and never overwritten. npm tarballs are checked against the registry metadata's digest before they are stored.
+
+These depend on the deployment as much as on the code:
+
+- The storage bucket and the bunten process itself must be trusted. Anything that can write to the bucket can replace what every client receives. Give runners no access to it.
+- Write-once storage on S3 relies on the backend honoring `If-None-Match: *` on `PUT`. A backend that ignores it silently allows overwrites. This has been tested only against a fake S3 endpoint.
+- Go module files are not verified on ingest; the `go` client verifies them against `go.sum` and the checksum database. npm metadata is unsigned and is served as received from upstream.
+- bunten has no authentication and no TLS of its own. Expose it only on a network where every reachable client is meant to use it.
+- Resource limits bound, but do not eliminate, what one client can cost the others. See the memory and spool-disk figures in the [README](README.md).
+
+Report cache poisoning, key confusion between routes, path escapes, credential forwarding, or other violations of these boundaries through the private channel. Known gaps are listed under "Not implemented yet" in the README.
+
+## Continuous checks
+
+The Security workflow runs `bun audit` on the lockfile and scans the container image on amd64 and arm64 with a commit-pinned Anchore/Grype Action, on pull requests, main pushes, tag pushes, a daily schedule and manual dispatch. The first scan reports all findings; the second fails on high and critical findings that have a fix. A passing scan does not prove the image is free of vulnerabilities.
+
+Dependabot proposes weekly updates for Actions, Bun dependencies and the container base, with a seven-day cooldown on Bun dependencies. Branch protection must separately require these jobs to make them merge gates.

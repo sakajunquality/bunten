@@ -1,0 +1,331 @@
+# bunten
+
+**bunten** (分店, "branch shop", + Bun) is a stateless, read-only, pull-through
+cache for package registries. Run it inside your CI cluster, in front of the
+public registries, so CI runners stop re-downloading the same packages through
+a NAT gateway.
+
+Supported ecosystems:
+
+| Prefix  | Upstream (fixed per adapter)  | Clients            |
+| ------- | ----------------------------- | ------------------ |
+| `/npm/` | `https://registry.npmjs.org`  | npm, pnpm          |
+| `/go/`  | `https://proxy.golang.org`    | `go` (GOPROXY)     |
+
+It runs on Bun with TypeScript and has no runtime dependencies.
+
+> Status: early skeleton. See [Not implemented yet](#not-implemented-yet).
+
+## How it works
+
+Each ecosystem is a small adapter (`src/adapters/*.ts`). It sorts every request
+path into one of four classes. Any path it does not recognise is denied.
+
+| Class         | Behaviour |
+| ------------- | --------- |
+| `immutable`   | Stored once in object storage and never overwritten. After that the object never goes upstream again. |
+| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). If upstream fails, bunten serves the expired copy (stale-if-error). |
+| `passthrough` | Relayed and not cached. No route uses it yet. |
+| `deny`        | Returns 404. Only `GET` and `HEAD` are allowed anywhere; other methods get 405. |
+
+Other behaviour:
+
+- **Bytes are kept as sent.** Responses are stored and returned exactly as
+  upstream sent them. Metadata is not rewritten.
+- **Write-once storage.** Storage has a `putIfAbsent` operation. Concurrent
+  misses for the same key in one process share a single upstream fetch
+  (singleflight). Across pods, write-once storage makes duplicate fetches
+  harmless.
+- **Conditional requests.** bunten answers `If-None-Match` itself with 304 and
+  does not revalidate upstream. For `immutable` objects the ETag is derived
+  from the storage key, because the bytes under a key never change. For
+  `mutable` responses it is upstream's ETag, or a content hash if upstream
+  sent none.
+- **Negative caching.** Upstream 404/410 answers can be cached for a short
+  time. This is on by default for Go (1 min), because `GOPROXY=<bunten>,direct`
+  makes repeated misses common.
+- **npm tarballs are checked before they are stored.** Before downloading,
+  bunten finds the version in the package metadata whose `dist.tarball` URL
+  path equals the requested path. If none matches, it refreshes the metadata
+  once and tries again. It takes the expected digest from that version's
+  `dist.integrity` (SRI; the strongest of sha512/384/256/1 that is present). It
+  falls back to the legacy hex `dist.shasum` only when there is no `integrity`.
+  The download is hashed as it streams in. If no version matches or the hash
+  differs, nothing is stored and the client gets 502. Go modules are not
+  checked on ingest; the `go` command checks them against `go.sum` and the
+  checksum database.
+
+### How an immutable miss works
+
+1. **Singleflight per key.** Concurrent requests for the same key wait for one
+   leader and use no fill slot.
+2. **A fill slot.** The leader takes a slot from a global semaphore
+   (`BUNTEN_MAX_CONCURRENT_FILLS`). If `BUNTEN_FILL_QUEUE` requests are already
+   waiting, it answers `503` with `Retry-After: 1`.
+3. **Expected digest.** For npm tarballs, the digest is resolved from metadata
+   before anything is downloaded.
+4. **Spool to disk.** The upstream body is streamed to a temp file in
+   `BUNTEN_SPOOL_DIR` and hashed on the way. Memory use per fill is one chunk.
+   A body over `BUNTEN_MAX_OBJECT_BYTES` is aborted.
+5. **Store.** If the digest matches, the spool file is `putIfAbsent`-ed into
+   storage. The spool file is always deleted afterwards. If the storage write
+   fails, the client gets 502; bunten never serves from the spool.
+6. **Serve from storage.** Every waiting request reads the object back from
+   storage. If another pod won the put race, they get the winner's bytes. If
+   the object is gone on read-back, the client gets 502.
+
+The client waits for the full download and check before the first byte
+arrives. Worst-case spool disk use is `BUNTEN_MAX_CONCURRENT_FILLS` ×
+`BUNTEN_MAX_OBJECT_BYTES` (16 × 512MiB = 8GiB by default); with the `fs` backend the copy into storage
+briefly doubles that. Give the spool its own size-limited volume. At startup
+bunten deletes leftover spool files from a crashed run: only regular files
+named `<uuid>.part` that are more than an hour old, nothing else in the
+directory.
+
+Mutable responses are fetched into memory, capped by
+`BUNTEN_MUTABLE_MAX_FETCH_BYTES`. When upstream sends a usable Content-Length,
+the body goes into a single preallocated buffer. Concurrent fetches are limited
+by `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` with a queue of
+`BUNTEN_MUTABLE_FETCH_QUEUE`. When the queue is full, bunten serves a stale
+copy if it has one, and otherwise answers 503. The limit is a count, not a byte
+budget: worst-case memory for in-flight mutable fetches is
+`BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` × `BUNTEN_MUTABLE_MAX_FETCH_BYTES`
+(16 × 128MiB = 2GiB by default), on top of the LRU.
+
+### Route tables
+
+**npm** (path after `/npm`)
+
+| Path | Class |
+| ---- | ----- |
+| `/<name>/-/<file>.tgz`, `/@scope/<name>/-/<file>.tgz` | immutable, integrity verified |
+| `/<name>`, `/@scope/<name>`, `/@scope%2f<name>` | mutable. Two variants chosen from `Accept`: abbreviated (`application/vnd.npm.install-v1+json`) or full JSON |
+| `/<name>/<version-or-tag>` | mutable |
+| `/-/npm/v1/attestations/<spec>`, `/-/npm/v1/keys` | mutable |
+| anything else (publish, login, audit, search, …) | deny |
+
+**Go** (path after `/go`; module paths keep their `!x` case escapes)
+
+| Path | Class |
+| ---- | ----- |
+| `/<module>/@v/<version>.info\|.mod\|.zip` | immutable if `<version>` is canonical semver (`vX.Y.Z[-pre][+incompatible]`, which includes pseudo-versions); otherwise (branch, commit hash) mutable |
+| `/<module>/@v/list`, `/<module>/@latest` | mutable |
+| `/sumdb/...` | 404. The `go` command then talks to the checksum database directly |
+| anything else | deny |
+
+### Content-encoding
+
+bunten always sends `Accept-Encoding: identity` upstream. Bun's `fetch` also
+decodes any encoding that upstream applies anyway. As a result:
+
+- cached bytes are always the identity-encoded body;
+- the cache key never depends on the client's `Accept-Encoding`;
+- upstream's `Content-Encoding` and `Content-Length` are never forwarded, and
+  bunten sets its own `Content-Length`.
+
+Responses to clients are not compressed. This costs bandwidth on large npm
+packuments, which is cheap inside a cluster.
+
+## Usage
+
+```sh
+bun run src/main.ts          # listens on :8080, fs storage in ./data
+```
+
+**pnpm / npm**
+
+```sh
+export npm_config_registry=http://bunten.ci.svc:8080/npm/
+pnpm install
+```
+
+> **Important:** bunten does not rewrite metadata, so the `dist.tarball` URLs
+> it serves still point at `https://registry.npmjs.org`. Whether tarballs then
+> come through bunten depends on the client:
+>
+> - **npm v9+** replaces the `registry.npmjs.org` host with the configured
+>   registry (`replace-registry-host=npmjs`, the default). Tarballs come
+>   through bunten. Tested with npm 11.7.
+> - **pnpm with a lockfile** that records no tarball URLs (the normal case for
+>   registry packages) builds tarball URLs from the configured registry.
+>   Tarballs come through bunten. Tested with pnpm 10.1 and
+>   `--frozen-lockfile`.
+> - **pnpm without a lockfile** uses `dist.tarball` as served, so tarballs go
+>   straight to `registry.npmjs.org` and only metadata comes through bunten.
+>   pnpm then records those URLs in the lockfile it writes. Seen with pnpm
+>   10.1.
+
+**Go**
+
+```sh
+export GOPROXY=http://bunten.ci.svc:8080/go,direct
+# GOSUMDB is left at its default; bunten does not proxy /sumdb/.
+go mod download
+```
+
+**Docker**
+
+```sh
+docker build -t bunten .
+docker run -p 8080:8080 -v bunten-data:/data -v bunten-spool:/spool bunten
+```
+
+**Endpoints:** `/healthz` returns `ok`. `/metrics` serves Prometheus text with
+these counters:
+
+- `bunten_requests_total{ecosystem,class,status}`
+- `bunten_cache_results_total{ecosystem,class,result=hit|miss|stale|negative}`
+- `bunten_upstream_errors_total{ecosystem}`
+- `bunten_integrity_failures_total{ecosystem}`
+- `bunten_bytes_served_total{ecosystem,class}`
+- `bunten_storage_errors_total{ecosystem}`
+- `bunten_overload_rejections_total{ecosystem,class}`
+
+## Configuration
+
+All settings come from environment variables and all are optional.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `BUNTEN_HOST` | `0.0.0.0` | Listen address |
+| `BUNTEN_PORT` | `8080` | Listen port |
+| `BUNTEN_ADAPTERS` | `npm,go` | Enabled ecosystems |
+| `BUNTEN_NPM_UPSTREAM` | `https://registry.npmjs.org` | npm upstream base URL |
+| `BUNTEN_GO_UPSTREAM` | `https://proxy.golang.org` | Go upstream base URL |
+| `BUNTEN_NPM_NEGATIVE_TTL` | `0` (off) | How long npm 404/410 answers are cached |
+| `BUNTEN_GO_NEGATIVE_TTL` | `1m` | How long Go 404/410 answers are cached |
+| `BUNTEN_STORAGE` | `fs` | `memory`, `fs` or `s3` |
+| `BUNTEN_FS_ROOT` | `./data` (`/data` in Docker) | Root directory for `fs` storage |
+| `BUNTEN_S3_BUCKET` | – | Bucket name, required for `s3` |
+| `BUNTEN_S3_PREFIX` | `""` | Key prefix inside the bucket |
+| `BUNTEN_S3_ENDPOINT` | – | S3-compatible endpoint (MinIO, R2, …) |
+| `BUNTEN_S3_REGION` | – | Region |
+| `BUNTEN_S3_VIRTUAL_HOSTED_STYLE` | `false` | Use virtual-hosted-style URLs |
+| `BUNTEN_SERVE_MODE` | `stream` | `stream` serves immutable hits through bunten. `redirect` sends a 302 to a presigned URL (S3 only; other backends fall back to `stream`) |
+| `BUNTEN_PRESIGN_TTL` | `15m` | Lifetime of presigned URLs |
+| `BUNTEN_MUTABLE_TTL` | `5m` | How long a mutable response stays fresh |
+| `BUNTEN_MUTABLE_CACHE_BYTES` | `256MiB` | Total memory budget for the mutable LRU |
+| `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` | `32MiB` | Largest mutable response kept in the LRU (larger ones are served but not cached) |
+| `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched; held in memory |
+| `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
+| `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
+| `BUNTEN_MAX_OBJECT_BYTES` | `512MiB` | Largest immutable upstream body; spooled to disk, not memory |
+| `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
+| `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
+| `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/spool` in Docker) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
+| `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Timeout for one upstream request |
+
+Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
+`MB`/`MiB` and `GB`/`GiB`.
+
+S3 credentials are read by Bun from the standard `S3_*` / `AWS_*` variables
+(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, …).
+
+### Storage backends
+
+- **`memory`** is unbounded and intended for tests.
+- **`fs`** streams the input into a temp file, then `link(2)`s it into place.
+  That makes put-if-absent atomic and readers never see partial files. The temp
+  file is removed even when the write fails. Uppercase letters
+  in keys are escaped (`A` → `!a`, `!` → `!!`) so that case-insensitive
+  filesystems cannot merge two keys.
+- **`s3`** uses Bun's built-in S3 client; there is no AWS SDK. Bun's
+  `S3Client.write()` cannot set request headers. So for a conditional write,
+  bunten asks Bun to presign a short-lived PUT URL and sends the PUT itself
+  with `If-None-Match: *`. The body is the spool file, sent with
+  `Content-Length` (not chunked). A 412 or 409 response means the object already
+  exists. AWS S3 supports this (conditional writes, since Aug 2024), and so do
+  recent MinIO and Cloudflare R2. **A store that ignores `If-None-Match` on
+  PUT will silently overwrite.** Check that your store supports it.
+
+## Security model
+
+CI runners execute untrusted pull-request code, so bunten assumes clients are
+hostile:
+
+- **No writes.** Only `GET` and `HEAD` are allowed. There are no publish,
+  login or admin endpoints.
+- **Fixed upstream.** Each adapter's upstream host comes from config and is
+  never derived from the request. Query strings are ignored and never
+  forwarded.
+- **Upstream requests are built from scratch.** No client header is forwarded.
+  This includes `Authorization`, `Cookie`, `Accept-Encoding` and
+  `X-Forwarded-*`. Requests that carry `Authorization` are served as anonymous
+  and share the anonymous cache. bunten is meant for public packages only;
+  private packages will 404.
+- **Strict path validation.**
+  - Paths must be printable ASCII.
+  - Paths must not contain backslashes, empty segments, `.` or `..` segments,
+    or any percent-encoding. The one exception is npm's `@scope%2fname`, which
+    is normalised before validation.
+  - Each adapter then applies its own character set (npm names, Go module path
+    elements and versions).
+  - Storage backends check keys again before use.
+  - Bun.serve already resolves dot segments in the request target before
+    bunten sees it, so `/npm/../go/x` is handled as `/go/x` and cannot escape a
+    prefix.
+- **Cache keys never depend on raw client input.** The npm metadata variant
+  comes from `Accept` but is reduced to exactly two values. `Accept-Encoding`
+  does not affect keys.
+- **Write-once storage.** Once stored, an immutable object is never replaced.
+- **Verified npm tarballs.** An npm tarball is stored only after its hash
+  matches the registry's published integrity value.
+
+## Development
+
+```sh
+bun install --frozen-lockfile --ignore-scripts   # dev dependencies only (typescript, @types/bun)
+bun run check        # typecheck + tests (what CI runs)
+bun run test         # uses a fake upstream on an ephemeral port; no network
+bun run typecheck    # tsc --noEmit (strict)
+```
+
+Layout:
+
+```
+src/
+  main.ts              entry point (Bun.serve)
+  server.ts            method filter, /healthz, /metrics, prefix routing
+  config.ts            environment configuration
+  core/                types, cache engine, singleflight, semaphore, spool, LRU, metrics, path validation
+  adapters/npm.ts      npm route table + tarball integrity verification
+  adapters/go.ts       GOPROXY route table
+  storage/             memory, fs, s3 backends behind one interface
+test/                  bun test suites
+```
+
+To add an ecosystem, write an `Adapter` with a `name`, a fixed `upstream`, a
+`negativeTtlMs` and a `classify(path, headers) → Route` function. Then register
+it in `src/server.ts`.
+
+## Not implemented yet
+
+- **pnpm tarballs bypass bunten when there is no lockfile.** Metadata is not
+  rewritten, so pnpm resolving from scratch fetches tarballs directly from
+  `registry.npmjs.org`. Installs from a lockfile go through bunten. See
+  [Usage](#usage).
+- **No progressive serving on a cold miss.** The client receives nothing until
+  the full download is hashed and stored. This is deliberate.
+- **Fills always read back from storage.** With S3, that is one extra round
+  trip per miss.
+- **Mutable responses live only in memory.** They are not also written to
+  object storage as a stale fallback, so a restarted pod has no stale copy. The
+  code has a marked place for this in `Engine.getMutable`.
+- **No upstream revalidation.** bunten does not send `If-None-Match` to
+  upstream; an expired mutable entry is simply fetched again.
+- No GCS backend. The storage interface is generic.
+- `redirect` serve mode is wired up only for S3 (`presignGet`). It has not been
+  tested against real S3.
+- S3 conditional writes are tested only against a fake S3 endpoint, not real
+  AWS, MinIO or R2.
+- No compression of responses to clients.
+- No `passthrough` routes yet.
+- Singleflight, the semaphores and the queues are per process only. There is
+  no coordination across pods.
+- No eviction or lifecycle for object storage. Use bucket lifecycle rules.
+- No structured logging or tracing.
+- No yarn-specific behaviour has been checked.
+
+## License
+
+[MIT](LICENSE)

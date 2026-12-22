@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+*.tsbuildinfo
+*.log
+
+# Local fs storage root used by `bun run start`.
+data/
+
+.env
+.env.*
+!.env.example
