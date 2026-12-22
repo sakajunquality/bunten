@@ -3,6 +3,7 @@
  * adapters, and request accounting. All caching logic lives in the engine.
  */
 
+import { createGithubAdapter } from "./adapters/github.ts";
 import { createGoAdapter } from "./adapters/go.ts";
 import { createNpmAdapter } from "./adapters/npm.ts";
 import type { Config } from "./config.ts";
@@ -29,6 +30,7 @@ export function createAdapters(config: Config): Adapter[] {
   const adapters: Adapter[] = [];
   if (config.npm.enabled) adapters.push(createNpmAdapter(config.npm));
   if (config.go.enabled) adapters.push(createGoAdapter(config.go));
+  if (config.github.enabled) adapters.push(createGithubAdapter(config.github));
   return adapters;
 }
 

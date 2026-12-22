@@ -5,6 +5,7 @@
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseRepo } from "./adapters/github.ts";
 
 export interface AdapterConfig {
   enabled: boolean;
@@ -51,6 +52,12 @@ export interface Config {
   upstreamTimeoutMs: number;
   npm: AdapterConfig;
   go: AdapterConfig;
+  github: AdapterConfig & {
+    /** Repositories ("owner/repo") whose release assets are served. */
+    repos: string[];
+    /** Hosts ("host" or "host:port") a release download may be redirected to. */
+    redirectHosts: string[];
+  };
 }
 
 type Env = Record<string, string | undefined>;
@@ -93,18 +100,66 @@ function upstreamUrl(s: string): string {
   return s.replace(/\/+$/, "");
 }
 
+function list(s: string): string[] {
+  return s
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function githubRepos(s: string): string[] {
+  const seen = new Map<string, string>();
+  for (const entry of list(s)) {
+    if (parseRepo(entry) === null) {
+      throw new Error(`BUNTEN_GITHUB_REPOS: ${JSON.stringify(entry)} is not owner/repo (wildcards are not supported)`);
+    }
+    if (!seen.has(entry.toLowerCase())) seen.set(entry.toLowerCase(), entry);
+  }
+  return [...seen.values()];
+}
+
+/**
+ * Parse redirect hosts into the form `URL.host` has for an https URL, which is
+ * what a redirect target is compared with: lowercase, IPv6 compressed, and
+ * without the port when it is 443.
+ */
+function redirectHosts(s: string): string[] {
+  const hosts = new Set<string>();
+  for (const entry of list(s)) {
+    let host = "";
+    if (/^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:\d+)?$/.test(entry)) {
+      try {
+        host = new URL(`https://${entry}`).host;
+      } catch {
+        // Reported below.
+      }
+    }
+    if (host === "") {
+      throw new Error(`BUNTEN_GITHUB_REDIRECT_HOSTS: ${JSON.stringify(entry)} is not a host or host:port`);
+    }
+    hosts.add(host);
+  }
+  return [...hosts];
+}
+
+const ADAPTER_NAMES = ["npm", "go", "github"];
+
 export function loadConfig(env: Env = process.env): Config {
   const get = (k: string, d: string) => {
     const v = env[k];
     return v === undefined || v === "" ? d : v;
   };
   const opt = (k: string) => (env[k] ? env[k] : undefined);
-  const adapters = new Set(
-    get("BUNTEN_ADAPTERS", "npm,go")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
+  const adapters = new Set(list(get("BUNTEN_ADAPTERS", "npm,go")));
+  for (const name of adapters) {
+    if (!ADAPTER_NAMES.includes(name)) {
+      throw new Error(`BUNTEN_ADAPTERS: unknown adapter ${JSON.stringify(name)} (use ${ADAPTER_NAMES.join(", ")})`);
+    }
+  }
+  const repos = githubRepos(get("BUNTEN_GITHUB_REPOS", ""));
+  if (adapters.has("github") && repos.length === 0) {
+    throw new Error("BUNTEN_GITHUB_REPOS must list at least one owner/repo when the github adapter is enabled");
+  }
 
   const storageKind = get("BUNTEN_STORAGE", "fs");
   if (storageKind !== "memory" && storageKind !== "fs" && storageKind !== "s3") {
@@ -151,6 +206,13 @@ export function loadConfig(env: Env = process.env): Config {
       enabled: adapters.has("go"),
       upstream: upstreamUrl(get("BUNTEN_GO_UPSTREAM", "https://proxy.golang.org")),
       negativeTtlMs: parseDuration(get("BUNTEN_GO_NEGATIVE_TTL", "1m")),
+    },
+    github: {
+      enabled: adapters.has("github"),
+      upstream: upstreamUrl(get("BUNTEN_GITHUB_UPSTREAM", "https://github.com")),
+      negativeTtlMs: parseDuration(get("BUNTEN_GITHUB_NEGATIVE_TTL", "1m")),
+      repos,
+      redirectHosts: redirectHosts(get("BUNTEN_GITHUB_REDIRECT_HOSTS", "release-assets.githubusercontent.com")),
     },
   };
 }

@@ -7,10 +7,14 @@ a NAT gateway.
 
 Supported ecosystems:
 
-| Prefix  | Upstream (fixed per adapter)  | Clients            |
-| ------- | ----------------------------- | ------------------ |
-| `/npm/` | `https://registry.npmjs.org`  | npm, pnpm, Bun     |
-| `/go/`  | `https://proxy.golang.org`    | `go` (GOPROXY)     |
+| Prefix     | Upstream (fixed per adapter)  | Clients            |
+| ---------- | ----------------------------- | ------------------ |
+| `/npm/`    | `https://registry.npmjs.org`  | npm, pnpm, Bun     |
+| `/go/`     | `https://proxy.golang.org`    | `go` (GOPROXY)     |
+| `/github/` | `https://github.com`          | anything that downloads a release asset by URL, such as `setup-bun` |
+
+`/github/` is off by default and serves release assets only for the
+repositories you list. See [GitHub Releases](#github-releases).
 
 It runs on Bun with TypeScript and has no runtime dependencies.
 
@@ -43,7 +47,7 @@ Other behaviour:
   sent none.
 - **Negative caching.** Upstream 404/410 answers can be cached for a short
   time. This is on by default for Go (1 min), because `GOPROXY=<bunten>,direct`
-  makes repeated misses common.
+  makes repeated misses common, and for GitHub release assets (1 min).
 - **npm tarballs are checked before they are stored.** Before downloading,
   bunten finds the version in the package metadata whose `dist.tarball` URL
   path equals the requested path. If none matches, it refreshes the metadata
@@ -54,6 +58,11 @@ Other behaviour:
   differs, nothing is stored and the client gets 502. Go modules are not
   checked on ingest; the `go` command checks them against `go.sum` and the
   checksum database.
+- **GitHub release assets are not checked, and the first copy is kept.** A
+  release download carries no digest, so bunten stores what it receives. A
+  maintainer can replace an asset under the same name; bunten keeps serving
+  the copy it stored first. Verify the download in the client when the project
+  publishes checksums or signatures.
 
 ### How an immutable miss works
 
@@ -112,6 +121,16 @@ budget: worst-case memory for in-flight mutable fetches is
 | `/<module>/@v/list`, `/<module>/@latest` | mutable |
 | `/sumdb/...` | 404. The `go` command then talks to the checksum database directly |
 | anything else | deny |
+
+**GitHub Releases** (path after `/github`; the same path as on `github.com`)
+
+| Path | Class |
+| ---- | ----- |
+| `/<owner>/<repo>/releases/download/<tag>/<asset>` | immutable, if `<owner>/<repo>` is in `BUNTEN_GITHUB_REPOS`; not verified |
+| anything else (`/releases/latest/download/...`, source archives, other repositories, …) | deny |
+
+Owner and repository names are matched without regard to case, as on GitHub,
+and all spellings share one stored object. Tag and asset names keep their case.
 
 ### Content-encoding
 
@@ -219,8 +238,8 @@ Tested with Bun 1.5.0:
   `BUN_COMPILE_TARGET_TARBALL_URL`, for example to
   `http://bunten.ci.svc:8080/npm/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz`.
   bunten verifies it like any other tarball.
-- Downloads that do not use the npm registry are out of scope, for example the
-  Bun release that `setup-bun` fetches from GitHub.
+- `setup-bun` downloads Bun from GitHub Releases, not from the npm registry.
+  See [GitHub Releases](#github-releases).
 
 **Go**
 
@@ -247,19 +266,74 @@ these counters:
 - `bunten_storage_errors_total{ecosystem}`
 - `bunten_overload_rejections_total{ecosystem,class}`
 
+### GitHub Releases
+
+The adapter is off by default. Enable it and list the repositories it may
+serve, in the environment bunten starts with:
+
+```sh
+export BUNTEN_ADAPTERS=npm,go,github
+export BUNTEN_GITHUB_REPOS=oven-sh/bun,BurntSushi/ripgrep
+bun run src/main.ts
+```
+
+A client then downloads from bunten by replacing `https://github.com` with the
+bunten URL and the `/github` prefix:
+
+```
+https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+http://bunten.ci.svc:8080/github/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+```
+
+There is no setting that redirects every tool at once; each tool needs its own
+download URL option. For example, `setup-bun` (tested with v2.2.0 and no other
+network access):
+
+```yaml
+- uses: oven-sh/setup-bun@v2
+  with:
+    bun-download-url: http://bunten.ci.svc:8080/github/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+```
+
+With `bun-download-url`, `setup-bun` does not resolve a version itself, so the
+URL must name the exact release and platform.
+
+- **Only listed repositories.** A request for any other repository is denied
+  without an upstream request. Entries are exact `owner/repo` names; there are
+  no wildcards.
+- **Assets are not verified.** See [How it works](#how-it-works). To drop a
+  stored asset, delete its object (`github/<owner>/<repo>/<tag>/<asset>`, owner
+  and repository in lowercase) from storage.
+- **Redirects are limited.** GitHub answers a download with a redirect to its
+  asset host. bunten follows a redirect only to `github.com` itself or to a
+  host in `BUNTEN_GITHUB_REDIRECT_HOSTS`, and otherwise answers 502. If GitHub
+  starts using another asset host, add it there.
+- **Public repositories only.** bunten sends no credentials, so assets of
+  private repositories answer 404.
+- **Not served:** `/releases/latest/download/...`, source archives
+  (`/archive/...`), tags that need percent-encoding in the URL, such as tags
+  that contain `/` or `@`, and tag or asset names longer than 100 characters.
+- **Large assets.** The whole download must finish within
+  `BUNTEN_UPSTREAM_TIMEOUT` and fit in `BUNTEN_MAX_OBJECT_BYTES`.
+
 ## Configuration
 
-All settings come from environment variables and all are optional.
+All settings come from environment variables and all are optional, except that
+the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
 | `BUNTEN_HOST` | `0.0.0.0` | Listen address |
 | `BUNTEN_PORT` | `8080` | Listen port |
-| `BUNTEN_ADAPTERS` | `npm,go` | Enabled ecosystems |
+| `BUNTEN_ADAPTERS` | `npm,go` | Enabled adapters: `npm`, `go`, `github`. An unknown name stops startup |
 | `BUNTEN_NPM_UPSTREAM` | `https://registry.npmjs.org` | npm upstream base URL |
 | `BUNTEN_GO_UPSTREAM` | `https://proxy.golang.org` | Go upstream base URL |
 | `BUNTEN_NPM_NEGATIVE_TTL` | `0` (off) | How long npm 404/410 answers are cached |
 | `BUNTEN_GO_NEGATIVE_TTL` | `1m` | How long Go 404/410 answers are cached |
+| `BUNTEN_GITHUB_REPOS` | – | Repositories whose release assets are served, as `owner/repo,owner/repo`. Required when `github` is enabled; bunten does not start without it |
+| `BUNTEN_GITHUB_UPSTREAM` | `https://github.com` | GitHub base URL |
+| `BUNTEN_GITHUB_REDIRECT_HOSTS` | `release-assets.githubusercontent.com` | Hosts (`host` or `host:port`) a release download may be redirected to, besides the upstream itself |
+| `BUNTEN_GITHUB_NEGATIVE_TTL` | `1m` | How long GitHub 404/410 answers are cached |
 | `BUNTEN_STORAGE` | `fs` | `memory`, `fs` or `s3` |
 | `BUNTEN_FS_ROOT` | `./data` (`/home/nonroot/data` in the image) | Root directory for `fs` storage |
 | `BUNTEN_S3_BUCKET` | – | Bucket name, required for `s3` |
@@ -279,7 +353,7 @@ All settings come from environment variables and all are optional.
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
 | `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/tmp/bunten-spool` in the image) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
-| `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Timeout for one upstream request |
+| `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
 
 Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
 `MB`/`MiB` and `GB`/`GiB`.
@@ -314,6 +388,14 @@ hostile:
 - **Fixed upstream.** Each adapter's upstream host comes from config and is
   never derived from the request. Query strings are ignored and never
   forwarded.
+- **Redirects.** For GitHub, bunten follows an upstream redirect only to the
+  upstream's own host or to a host in `BUNTEN_GITHUB_REDIRECT_HOSTS`, and
+  checks every hop before contacting it. The target must use https, unless
+  `BUNTEN_GITHUB_UPSTREAM` itself is set to an `http` URL. For npm and Go it
+  follows whatever redirect the configured upstream sends.
+- **Allowlisted repositories.** The GitHub adapter serves only the
+  repositories in `BUNTEN_GITHUB_REPOS`, so clients cannot use bunten to fetch
+  and store assets of arbitrary repositories.
 - **Upstream requests are built from scratch.** No client header is forwarded.
   This includes `Authorization`, `Cookie`, `Accept-Encoding` and
   `X-Forwarded-*`. Requests that carry `Authorization` are served as anonymous
@@ -325,7 +407,7 @@ hostile:
     or any percent-encoding. The one exception is npm's `@scope%2fname`, which
     is normalised before validation.
   - Each adapter then applies its own character set (npm names, Go module path
-    elements and versions).
+    elements and versions, GitHub repository, tag and asset names).
   - Storage backends check keys again before use.
   - Bun.serve already resolves dot segments in the request target before
     bunten sees it, so `/npm/../go/x` is handled as `/go/x` and cannot escape a
@@ -335,7 +417,8 @@ hostile:
   does not affect keys.
 - **Write-once storage.** Once stored, an immutable object is never replaced.
 - **Verified npm tarballs.** An npm tarball is stored only after its hash
-  matches the registry's published integrity value.
+  matches the registry's published integrity value. Go modules and GitHub
+  release assets are stored unverified.
 
 ## Development
 
@@ -356,6 +439,7 @@ src/
   core/                types, cache engine, singleflight, semaphore, spool, LRU, metrics, path validation
   adapters/npm.ts      npm route table + tarball integrity verification
   adapters/go.ts       GOPROXY route table
+  adapters/github.ts   GitHub release asset route table + repository allowlist
   storage/             memory, fs, s3 backends behind one interface
 test/                  bun test suites
 ```
@@ -387,6 +471,13 @@ it in `src/server.ts`.
   is not rewritten, so pnpm or Bun resolving from scratch fetches tarballs
   directly from `registry.npmjs.org`. Installs from a lockfile go through
   bunten. See [Usage](#usage).
+- **GitHub release assets are neither verified nor refreshed.** bunten keeps
+  the first copy of an asset even if it is replaced upstream. The allowlist
+  has no wildcards. `/releases/latest/download/...`, source archives, tags that
+  need percent-encoding, tag or asset names over 100 characters and private
+  repositories are not served.
+- **npm and Go follow any upstream redirect.** Only the GitHub adapter limits
+  redirect targets.
 - **No progressive serving on a cold miss.** The client receives nothing until
   the full download is hashed and stored. This is deliberate.
 - **Fills always read back from storage.** With S3, that is one extra round

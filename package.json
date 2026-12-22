@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Stateless, read-only pull-through cache for package registries (npm, Go modules), built on Bun",
+  "description": "Stateless, read-only pull-through cache for package registries (npm, Go modules) and GitHub release assets, built on Bun",
   "module": "src/main.ts",
   "engines": {
     "bun": ">=1.5.0"

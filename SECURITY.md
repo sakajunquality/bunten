@@ -14,6 +14,7 @@ bunten is meant to serve CI runners that execute untrusted code, so its clients 
 
 - Clients can only read. Only `GET` and `HEAD` are accepted, and every path must match an adapter's route table.
 - The upstream host is fixed per adapter in configuration and is never derived from a request. No client header is forwarded upstream.
+- The GitHub adapter is off by default. When enabled, it serves release assets only for the repositories listed in configuration, and follows an upstream redirect only to the upstream's own host or to a configured asset host.
 - Objects in storage are written once and never overwritten. npm tarballs are checked against the registry metadata's digest before they are stored.
 
 These depend on the deployment as much as on the code:
@@ -21,6 +22,8 @@ These depend on the deployment as much as on the code:
 - The storage bucket and the bunten process itself must be trusted. Anything that can write to the bucket can replace what every client receives. Give runners no access to it.
 - Write-once storage on S3 relies on the backend honoring `If-None-Match: *` on `PUT`. A backend that ignores it silently allows overwrites. This has been tested only against a fake S3 endpoint.
 - Go module files are not verified on ingest; the `go` client verifies them against `go.sum` and the checksum database. npm metadata is unsigned and is served as received from upstream.
+- GitHub release assets are not verified on ingest, because a release download carries no digest. bunten stores the first copy it receives and keeps serving it even if the asset is replaced upstream. Everyone who can publish a release in a listed repository is trusted for that repository's assets; clients should verify downloads against checksums or signatures where the project publishes them.
+- For npm and Go, bunten follows whatever redirect the configured upstream sends. Only the GitHub adapter restricts redirect targets.
 - bunten has no authentication and no TLS of its own. Expose it only on a network where every reachable client is meant to use it.
 - Resource limits bound, but do not eliminate, what one client can cost the others. See the memory and spool-disk figures in the [README](README.md).
 
