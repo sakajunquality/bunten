@@ -45,6 +45,7 @@ export function testConfig(upstream: string, env: Record<string, string> = {}): 
     BUNTEN_STORAGE: "memory",
     BUNTEN_NPM_UPSTREAM: upstream,
     BUNTEN_GO_UPSTREAM: upstream,
+    BUNTEN_GITHUB_UPSTREAM: upstream,
     BUNTEN_UPSTREAM_TIMEOUT: "5s",
     ...env,
   });

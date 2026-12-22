@@ -89,6 +89,13 @@ export interface Adapter {
   /** How long upstream 404/410 answers are remembered (0 disables negative caching). */
   readonly negativeTtlMs: number;
   /**
+   * Hosts ("host" or "host:port") an upstream redirect may lead to, besides the
+   * upstream's own. When set, the engine follows redirects itself and fails the
+   * request on any other target. When unset, redirects are followed without a
+   * host check.
+   */
+  readonly redirectHosts?: readonly string[];
+  /**
    * Classify a request path. `path` is the raw (not percent-decoded) path after
    * the prefix, always starting with "/". Must return `deny` for anything unknown.
    */

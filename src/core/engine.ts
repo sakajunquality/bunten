@@ -9,6 +9,10 @@
  * adapter-chosen path and headers. No client header (Authorization, Cookie,
  * Accept-Encoding, ...) is ever forwarded.
  *
+ * Redirects: an adapter that sets `redirectHosts` has its upstream redirects
+ * followed here one hop at a time, and only to the upstream's own host or a
+ * listed host. Other adapters follow whatever redirect their upstream sends.
+ *
  * How an immutable miss works (memory per fill is O(chunk), not O(object)):
  *  1. singleflight per key (followers wait for the leader, using no slot);
  *  2. the leader takes a slot of the global fill semaphore (bounded queue,
@@ -90,6 +94,8 @@ const MUTABLE_HEADERS = ["content-type", "last-modified", "cache-control"];
 const USER_AGENT = `bunten/${pkg.version} (+pull-through cache)`;
 const NEGATIVE_CACHE_BYTES = 4 * 1024 * 1024;
 const RETRY_AFTER_SEC = "1";
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
 
 export class Engine {
   private readonly lru: ByteLRU<CachedResponse>;
@@ -448,12 +454,7 @@ export class Engine {
     };
     let res: Response;
     try {
-      res = await this.fetchImpl(adapter.upstream + up.path, {
-        method: "GET",
-        headers: this.upstreamHeaders(up),
-        redirect: "follow",
-        signal: AbortSignal.timeout(this.opts.upstreamTimeoutMs),
-      });
+      res = await this.fetchUpstream(adapter, up);
     } catch (e) {
       return fail(`upstream fetch failed: ${errMsg(e)}`);
     }
@@ -466,6 +467,44 @@ export class Engine {
       return fail(`upstream status ${res.status}`);
     }
     return { kind: "ok", res };
+  }
+
+  /**
+   * Send the GET. An adapter with `redirectHosts` gets its redirects followed
+   * here, one hop at a time, so that each target can be checked before it is
+   * contacted. The same headers go to every hop; they carry no credentials.
+   */
+  private async fetchUpstream(adapter: Adapter, up: UpstreamRequest): Promise<Response> {
+    const init = {
+      method: "GET",
+      headers: this.upstreamHeaders(up),
+      // One deadline for the whole chain.
+      signal: AbortSignal.timeout(this.opts.upstreamTimeoutMs),
+    };
+    const start = adapter.upstream + up.path;
+    if (!adapter.redirectHosts) return this.fetchImpl(start, { ...init, redirect: "follow" });
+
+    const base = new URL(adapter.upstream);
+    let url = start;
+    for (let hop = 0; ; hop++) {
+      const res = await this.fetchImpl(url, { ...init, redirect: "manual" });
+      if (!REDIRECT_STATUSES.has(res.status)) return res;
+      await res.body?.cancel().catch(() => {});
+      if (hop === MAX_REDIRECTS) throw new Error("too many upstream redirects");
+      const location = res.headers.get("location");
+      if (!location) throw new Error("upstream redirect without a Location header");
+      let next: URL;
+      try {
+        next = new URL(location, url);
+      } catch {
+        throw new Error("upstream redirect with an invalid Location header");
+      }
+      // The message names only the host: the rest of the URL may be a signed link.
+      if (!redirectAllowed(next, base, adapter.redirectHosts)) {
+        throw new Error(`upstream redirected to a target that is not allowed (${next.protocol}//${next.host})`);
+      }
+      url = next.href;
+    }
   }
 
   // ------------------------------------------------------------------ helpers
@@ -530,6 +569,17 @@ export function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
     const s = t.trim();
     return s === "*" || norm(s) === target;
   });
+}
+
+/**
+ * Whether an upstream redirect may be followed to `next`. The target must be
+ * the upstream's own host or one of `hosts`, must carry no credentials, and
+ * must use https unless the upstream itself is configured with another scheme.
+ */
+export function redirectAllowed(next: URL, base: URL, hosts: readonly string[]): boolean {
+  if (next.username !== "" || next.password !== "") return false;
+  if (next.protocol !== "https:" && next.protocol !== base.protocol) return false;
+  return next.host === base.host || hosts.includes(next.host);
 }
 
 function immutableEtag(key: string): string {
