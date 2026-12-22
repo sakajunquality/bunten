@@ -269,11 +269,12 @@ these counters:
 ### GitHub Releases
 
 The adapter is off by default. Enable it and list the repositories it may
-serve:
+serve, in the environment bunten starts with:
 
 ```sh
-BUNTEN_ADAPTERS=npm,go,github
-BUNTEN_GITHUB_REPOS=oven-sh/bun,BurntSushi/ripgrep
+export BUNTEN_ADAPTERS=npm,go,github
+export BUNTEN_GITHUB_REPOS=oven-sh/bun,BurntSushi/ripgrep
+bun run src/main.ts
 ```
 
 A client then downloads from bunten by replacing `https://github.com` with the
