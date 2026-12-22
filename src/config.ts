@@ -18,7 +18,7 @@ export interface Config {
   host: string;
   port: number;
   storage: {
-    kind: "memory" | "fs" | "s3";
+    kind: "memory" | "fs" | "s3" | "gcs";
     fsRoot: string;
     s3: {
       bucket?: string;
@@ -26,6 +26,12 @@ export interface Config {
       endpoint?: string;
       region?: string;
       virtualHostedStyle: boolean;
+    };
+    gcs: {
+      bucket?: string;
+      prefix: string;
+      /** XML API base URL; only changed for emulators and tests. */
+      endpoint?: string;
     };
   };
   /** How immutable hits are served: proxied through bunten, or 302 to a presigned URL. */
@@ -162,8 +168,8 @@ export function loadConfig(env: Env = process.env): Config {
   }
 
   const storageKind = get("BUNTEN_STORAGE", "fs");
-  if (storageKind !== "memory" && storageKind !== "fs" && storageKind !== "s3") {
-    throw new Error(`BUNTEN_STORAGE must be memory, fs or s3 (got ${storageKind})`);
+  if (storageKind !== "memory" && storageKind !== "fs" && storageKind !== "s3" && storageKind !== "gcs") {
+    throw new Error(`BUNTEN_STORAGE must be memory, fs, s3 or gcs (got ${storageKind})`);
   }
   const serveMode = get("BUNTEN_SERVE_MODE", "stream");
   if (serveMode !== "stream" && serveMode !== "redirect") {
@@ -182,6 +188,11 @@ export function loadConfig(env: Env = process.env): Config {
         endpoint: opt("BUNTEN_S3_ENDPOINT"),
         region: opt("BUNTEN_S3_REGION"),
         virtualHostedStyle: get("BUNTEN_S3_VIRTUAL_HOSTED_STYLE", "false") === "true",
+      },
+      gcs: {
+        bucket: opt("BUNTEN_GCS_BUCKET"),
+        prefix: get("BUNTEN_GCS_PREFIX", ""),
+        endpoint: env.BUNTEN_GCS_ENDPOINT ? upstreamUrl(env.BUNTEN_GCS_ENDPOINT) : undefined,
       },
     },
     serveMode,

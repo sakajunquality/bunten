@@ -334,14 +334,17 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_GITHUB_UPSTREAM` | `https://github.com` | GitHub base URL |
 | `BUNTEN_GITHUB_REDIRECT_HOSTS` | `release-assets.githubusercontent.com` | Hosts (`host` or `host:port`) a release download may be redirected to, besides the upstream itself |
 | `BUNTEN_GITHUB_NEGATIVE_TTL` | `1m` | How long GitHub 404/410 answers are cached |
-| `BUNTEN_STORAGE` | `fs` | `memory`, `fs` or `s3` |
+| `BUNTEN_STORAGE` | `fs` | `memory`, `fs`, `s3` or `gcs` |
 | `BUNTEN_FS_ROOT` | `./data` (`/home/nonroot/data` in the image) | Root directory for `fs` storage |
 | `BUNTEN_S3_BUCKET` | – | Bucket name, required for `s3` |
 | `BUNTEN_S3_PREFIX` | `""` | Key prefix inside the bucket |
 | `BUNTEN_S3_ENDPOINT` | – | S3-compatible endpoint (MinIO, R2, …) |
 | `BUNTEN_S3_REGION` | – | Region |
 | `BUNTEN_S3_VIRTUAL_HOSTED_STYLE` | `false` | Use virtual-hosted-style URLs |
-| `BUNTEN_SERVE_MODE` | `stream` | `stream` serves immutable hits through bunten. `redirect` sends a 302 to a presigned URL (S3 only; other backends fall back to `stream`) |
+| `BUNTEN_GCS_BUCKET` | – | Bucket name, required for `gcs` |
+| `BUNTEN_GCS_PREFIX` | `""` | Object name prefix inside the bucket, as path segments such as `bunten/` |
+| `BUNTEN_GCS_ENDPOINT` | `https://storage.googleapis.com` | Base URL of the Cloud Storage XML API. It receives the access token, so it must be `https`, or `http` on loopback for an emulator |
+| `BUNTEN_SERVE_MODE` | `stream` | `stream` serves immutable hits through bunten. `redirect` sends a 302 to a presigned URL (S3 only; other backends, including `gcs`, fall back to `stream`) |
 | `BUNTEN_PRESIGN_TTL` | `15m` | Lifetime of presigned URLs |
 | `BUNTEN_MUTABLE_TTL` | `5m` | How long a mutable response stays fresh |
 | `BUNTEN_MUTABLE_CACHE_BYTES` | `256MiB` | Total memory budget for the mutable LRU |
@@ -358,8 +361,75 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
 `MB`/`MiB` and `GB`/`GiB`.
 
-S3 credentials are read by Bun from the standard `S3_*` / `AWS_*` variables
-(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, …).
+### Credentials
+
+bunten needs no long-lived key in a cluster. It obtains short-lived credentials
+from the platform, caches them in memory and renews them before they expire.
+There is nothing to configure in bunten itself: it reads the variables that the
+platform or the SDK conventions already define. At startup it loads the
+credentials once and logs where they came from, or why it could not. If the
+credential service does not answer, bunten keeps running and tries again on
+the next request. A setting that can never work stops startup instead: no
+usable source, or an invalid region, URI, endpoint, bucket or prefix.
+
+**AWS (`BUNTEN_STORAGE=s3`).** The first source that matches is used:
+
+| Source | Chosen when | Typical setup |
+| ------ | ----------- | ------------- |
+| Static keys | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set (or Bun's `S3_*` names), optionally with `AWS_SESSION_TOKEN` | MinIO, R2, local runs |
+| Web identity | `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` are set | IAM roles for service accounts (IRSA) on EKS, or any OIDC federation |
+| Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is set | EKS Pod Identity, ECS task roles |
+| Instance metadata | none of the above, and `AWS_EC2_METADATA_DISABLED` is not `true` | EC2 instance profile (IMDSv2 only) |
+
+- EKS sets these variables for you: associate the pod's service account with a
+  role (Pod Identity) or annotate it with the role ARN (IRSA).
+- Web identity calls `sts:AssumeRoleWithWebIdentity` at the regional endpoint
+  for `BUNTEN_S3_REGION`, then `AWS_REGION`, then `AWS_DEFAULT_REGION`.
+  `AWS_ENDPOINT_URL_STS` overrides the endpoint and `AWS_ROLE_SESSION_NAME` the
+  session name (default `bunten`). The override receives the identity token,
+  so it must be `https`, or `http` on loopback. The built-in endpoint covers
+  the `aws` and `aws-cn` partitions; set the override for any other.
+- Every source must return a session token and an expiration. An answer
+  without them is refused, because it could never be renewed.
+- A container credentials URI over plain `http` is accepted only for loopback
+  and the ECS and EKS Pod Identity addresses.
+- The role needs `s3:GetObject` and `s3:PutObject` on the bucket's objects, and
+  `s3:ListBucket` on the bucket: without it S3 answers "access denied" instead
+  of "not found" for an object that is not cached yet.
+- Not supported: shared config and credentials files, profiles, SSO,
+  `credential_process` and IMDSv1.
+
+**Google Cloud (`BUNTEN_STORAGE=gcs`).** bunten follows Application Default
+Credentials:
+
+1. the file named by `GOOGLE_APPLICATION_CREDENTIALS`;
+2. gcloud's `application_default_credentials.json` (under `CLOUDSDK_CONFIG`, or
+   `~/.config/gcloud`), if it exists;
+3. the metadata server. This is what GKE with Workload Identity Federation for
+   GKE, Compute Engine and Cloud Run use; there is no file to mount.
+
+Supported credential file types:
+
+| `type` | Use |
+| ------ | --- |
+| `external_account` | Workload Identity Federation from another platform, for example a Kubernetes service account token on EKS. The subject token is read from a `file` or a `url` source and exchanged at the Security Token Service, with service account impersonation if the file asks for it |
+| `service_account` | A service account key |
+| `authorized_user` | `gcloud auth application-default login` |
+| `impersonated_service_account` | One of the above, then impersonation |
+
+- Grant the identity `roles/storage.objectViewer` and
+  `roles/storage.objectCreator` on the bucket: read, list and create, without
+  delete or overwrite. bunten never lists objects, but without
+  `storage.objects.list` Cloud Storage may answer "forbidden" instead of "not
+  found" for an object that is not cached yet. It asks for the
+  `devstorage.read_write` scope; on Compute Engine the instance's access
+  scopes still limit the token.
+- Not supported: a quota project (`quota_project_id`,
+  `GOOGLE_CLOUD_QUOTA_PROJECT`), so a Requester Pays bucket does not work.
+- A credential file's `token_url`, `token_uri` and
+  `service_account_impersonation_url` must be `https` URLs on `googleapis.com`.
+- Not supported: `external_account` with an AWS, executable or certificate
+  source, and `external_account_authorized_user` (workforce pools).
 
 ### Storage backends
 
@@ -376,7 +446,14 @@ S3 credentials are read by Bun from the standard `S3_*` / `AWS_*` variables
   `Content-Length` (not chunked). A 412 or 409 response means the object already
   exists. AWS S3 supports this (conditional writes, since Aug 2024), and so do
   recent MinIO and Cloudflare R2. **A store that ignores `If-None-Match` on
-  PUT will silently overwrite.** Check that your store supports it.
+  PUT will silently overwrite.** Check that your store supports it. With
+  temporary credentials, a presigned URL stops working when the credentials
+  that signed it expire, which can be sooner than `BUNTEN_PRESIGN_TTL`.
+- **`gcs`** talks to the Cloud Storage XML API with an OAuth access token; there
+  is no Google SDK and no HMAC key. The conditional write is a PUT with
+  `x-goog-if-generation-match: 0`, which Cloud Storage answers with 412 when
+  the object already exists. A token that Cloud Storage rejects is replaced
+  once and the request is sent again.
 
 ## Security model
 
@@ -416,6 +493,14 @@ hostile:
   comes from `Accept` but is reduced to exactly two values. `Accept-Encoding`
   does not affect keys.
 - **Write-once storage.** Once stored, an immutable object is never replaced.
+- **Storage credentials stay inside bunten.** They are held in memory, never
+  logged and never sent to a package upstream. Requests for credentials refuse
+  redirects. Error messages carry a status and the service's error code and
+  message, with anything bunten sent removed from them. One exception reaches
+  clients: with `BUNTEN_SERVE_MODE=redirect` the client receives a presigned
+  S3 URL, which with temporary credentials contains the session token and a
+  signature (not the secret key). It grants `GET` on that one object until it
+  expires.
 - **Verified npm tarballs.** An npm tarball is stored only after its hash
   matches the registry's published integrity value. Go modules and GitHub
   release assets are stored unverified.
@@ -440,7 +525,8 @@ src/
   adapters/npm.ts      npm route table + tarball integrity verification
   adapters/go.ts       GOPROXY route table
   adapters/github.ts   GitHub release asset route table + repository allowlist
-  storage/             memory, fs, s3 backends behind one interface
+  storage/             memory, fs, s3, gcs backends behind one interface
+  credentials/         AWS and Google credential sources, and their cache
 test/                  bun test suites
 ```
 
@@ -487,11 +573,16 @@ it in `src/server.ts`.
   code has a marked place for this in `Engine.getMutable`.
 - **No upstream revalidation.** bunten does not send `If-None-Match` to
   upstream; an expired mutable entry is simply fetched again.
-- No GCS backend. The storage interface is generic.
-- `redirect` serve mode is wired up only for S3 (`presignGet`). It has not been
-  tested against real S3.
-- S3 conditional writes are tested only against a fake S3 endpoint, not real
-  AWS, MinIO or R2.
+- **Nothing cloud-specific has run against a real cloud.** The S3 and GCS
+  backends, the conditional writes and every credential source (IRSA, EKS Pod
+  Identity, the instance metadata service, the Google metadata server, Workload
+  Identity Federation, key files) are tested only against fake endpoints.
+- `redirect` serve mode is wired up only for S3 (`presignGet`). The GCS backend
+  has no presigned URLs.
+- No Azure Blob Storage backend.
+- AWS: no shared config or credentials files, profiles, SSO or
+  `credential_process`. Google: no AWS-, executable- or certificate-sourced
+  Workload Identity Federation.
 - No compression of responses to clients.
 - No `passthrough` routes yet.
 - Singleflight, the semaphores and the queues are per process only. There is
