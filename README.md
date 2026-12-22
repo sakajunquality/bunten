@@ -139,11 +139,26 @@ Each release is published to GitHub Container Registry for `linux/amd64` and
 tag, and a published version tag is never replaced.
 
 ```sh
-docker run --rm -p 8080:8080 -v bunten-data:/data ghcr.io/sakajunquality/bunten:vX.Y.Z
+docker run --rm -p 8080:8080 -v bunten-data:/home/nonroot ghcr.io/sakajunquality/bunten:vX.Y.Z
 ```
 
-The image runs as an unprivileged user, stores objects in `/data` and spools
-downloads in `/spool`. Every image carries a build provenance attestation:
+The image is built with [bunko](https://github.com/sakajunquality/bunko), not
+from a Dockerfile. bunten is compiled ahead of time (Bun's experimental `--aot`)
+into one executable on a `gcr.io/distroless/base-nossl-debian13` base, so the
+image has no shell, no package manager and no separate `bun` command.
+
+- It runs as the distroless `nonroot` user, `65532:65532`.
+- `fs` storage writes to `/home/nonroot/data`. With Docker, mount a named
+  volume at `/home/nonroot`: a volume mounted at a path the image does not have
+  is owned by root. In Kubernetes, mount a volume anywhere, set `fsGroup: 65532`
+  and point `BUNTEN_FS_ROOT` at it.
+- Downloads are spooled in `/tmp/bunten-spool`. With a read-only root
+  filesystem, mount an `emptyDir` or tmpfs at `/tmp`.
+
+Images up to `v0.1.0` were built from a Dockerfile on Alpine: they run as uid
+1000 and use `/data` and `/spool`.
+
+Every image carries a build provenance attestation:
 
 ```sh
 gh attestation verify oci://ghcr.io/sakajunquality/bunten:vX.Y.Z \
@@ -185,8 +200,7 @@ go mod download
 **Docker**
 
 ```sh
-docker build -t bunten .
-docker run -p 8080:8080 -v bunten-data:/data -v bunten-spool:/spool bunten
+docker run -p 8080:8080 -v bunten-data:/home/nonroot ghcr.io/sakajunquality/bunten:vX.Y.Z
 ```
 
 **Endpoints:** `/healthz` returns `ok`. `/metrics` serves Prometheus text with
@@ -214,7 +228,7 @@ All settings come from environment variables and all are optional.
 | `BUNTEN_NPM_NEGATIVE_TTL` | `0` (off) | How long npm 404/410 answers are cached |
 | `BUNTEN_GO_NEGATIVE_TTL` | `1m` | How long Go 404/410 answers are cached |
 | `BUNTEN_STORAGE` | `fs` | `memory`, `fs` or `s3` |
-| `BUNTEN_FS_ROOT` | `./data` (`/data` in Docker) | Root directory for `fs` storage |
+| `BUNTEN_FS_ROOT` | `./data` (`/home/nonroot/data` in the image) | Root directory for `fs` storage |
 | `BUNTEN_S3_BUCKET` | – | Bucket name, required for `s3` |
 | `BUNTEN_S3_PREFIX` | `""` | Key prefix inside the bucket |
 | `BUNTEN_S3_ENDPOINT` | – | S3-compatible endpoint (MinIO, R2, …) |
@@ -231,7 +245,7 @@ All settings come from environment variables and all are optional.
 | `BUNTEN_MAX_OBJECT_BYTES` | `512MiB` | Largest immutable upstream body; spooled to disk, not memory |
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
-| `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/spool` in Docker) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
+| `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/tmp/bunten-spool` in the image) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
 | `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Timeout for one upstream request |
 
 Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
@@ -313,9 +327,20 @@ src/
 test/                  bun test suites
 ```
 
+The image is described by the `bunko` key in `package.json`. To build it
+locally you need Bun 1.5.0, `gpgv` and bunko 0.14.0, on Linux with the target
+architecture, because ahead-of-time compilation cannot cross-compile:
+
+```sh
+bunx @sakajunquality/bunko@0.14.0 build . --platform linux/amd64 --push=false \
+  --oci-layout /tmp/bunten-layout --tarball /tmp/bunten.tar
+docker load -i /tmp/bunten.tar
+```
+
 To release, set `version` in `package.json`, merge that to `main`, and push
 the matching tag (`v` + the version). `.github/workflows/container.yml` then
-builds, checks, attests and publishes the image. If that run fails because of
+builds each platform on a runner of that platform, starts it, merges the
+platforms into one image, attests it and publishes it. If that run fails because of
 the workflow itself, fix it on `main` and run the workflow manually with the
 existing tag; tags are never moved.
 

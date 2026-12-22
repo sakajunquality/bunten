@@ -38,10 +38,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: docker build -t bunten.local/ci-candidate .
+      - uses: sakajunquality/setup-bunko@c46eb7583bdf5cf5c77895399e421199e3f27b9c # v0.3.0
+        with:
+          version: v0.14.0
+          bun-version: 1.5.0
+      - name: Build the image for this runner's platform
+        run: |
+          bunko build . --platform linux/amd64 --push=false --reproducible \
+            --oci-layout "$RUNNER_TEMP/layout" --tarball "$RUNNER_TEMP/image.tar"
       - name: Start the image and wait for /healthz
         run: |
-          docker run -d --name bunten -p 127.0.0.1:8080:8080 bunten.local/ci-candidate
+          image=$(docker load -q -i "$RUNNER_TEMP/image.tar" | sed -n 's/^Loaded image: //p')
+          docker run -d --name bunten --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop=ALL \
+            -e BUNTEN_STORAGE=memory -p 127.0.0.1:8080:8080 "$image"
           for _ in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/healthz; then exit 0; fi
             sleep 1
