@@ -14,7 +14,3 @@ updates:
     multi-ecosystem-group: dependencies
     cooldown:
       default-days: 7
-  - package-ecosystem: docker
-    directory: /
-    patterns: ["*"]
-    multi-ecosystem-group: dependencies

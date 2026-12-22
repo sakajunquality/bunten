@@ -30,4 +30,4 @@ Report cache poisoning, key confusion between routes, path escapes, credential f
 
 The Security workflow runs `bun audit` on the lockfile and scans the container image on amd64 and arm64 with a commit-pinned Anchore/Grype Action, on pull requests, main pushes, tag pushes, a daily schedule and manual dispatch. The first scan reports all findings; the second fails on high and critical findings that have a fix. A passing scan does not prove the image is free of vulnerabilities.
 
-Dependabot proposes weekly updates for Actions, Bun dependencies and the container base, with a seven-day cooldown on Bun dependencies. Branch protection must separately require these jobs to make them merge gates.
+Dependabot proposes weekly updates for Actions and Bun dependencies, with a seven-day cooldown on Bun dependencies. The container base is a distroless image pinned by digest in `package.json`; Dependabot does not track it, so it is updated by hand, and the daily scan is what reports a base that has fallen behind. Branch protection must separately require these jobs to make them merge gates.

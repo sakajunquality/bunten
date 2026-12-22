@@ -1,7 +1,0 @@
-node_modules
-data
-test
-.git
-*.log
-.env
-.env.*

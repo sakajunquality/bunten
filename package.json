@@ -9,6 +9,7 @@
   "engines": {
     "bun": ">=1.5.0"
   },
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "start": "bun run src/main.ts",
     "dev": "bun --watch run src/main.ts",
@@ -19,5 +20,28 @@
   "devDependencies": {
     "@types/bun": "1.5.0",
     "typescript": "7.1.2"
+  },
+  "bunko": {
+    "mode": "compile",
+    "entrypoint": "src/main.ts",
+    "base": "gcr.io/distroless/base-nossl-debian13@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b",
+    "build": {
+      "aot": true,
+      "aotWarnings": "error"
+    },
+    "user": "65532:65532",
+    "ports": [
+      8080
+    ],
+    "env": {
+      "BUNTEN_PORT": "8080",
+      "BUNTEN_FS_ROOT": "/home/nonroot/data",
+      "BUNTEN_SPOOL_DIR": "/tmp/bunten-spool"
+    },
+    "labels": {
+      "org.opencontainers.image.title": "bunten",
+      "org.opencontainers.image.description": "Stateless, read-only pull-through cache for package registries",
+      "org.opencontainers.image.licenses": "MIT"
+    }
   }
 }

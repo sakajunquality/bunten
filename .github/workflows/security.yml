@@ -45,14 +45,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: sakajunquality/setup-bunko@c46eb7583bdf5cf5c77895399e421199e3f27b9c # v0.3.0
+        with:
+          version: v0.14.0
+          bun-version: 1.5.0
       - name: Build the container
         env:
           IMAGE_ARCH: ${{ matrix.architecture }}
-        run: docker build --platform "linux/$IMAGE_ARCH" -t bunten.local/security-candidate .
+        run: |
+          bunko build . --platform "linux/$IMAGE_ARCH" --push=false --reproducible \
+            --oci-layout "$RUNNER_TEMP/layout"
+      # The scans read the OCI layout bunko wrote, not a copy re-exported by a Docker daemon.
       - name: Report all container vulnerability matches
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
         with:
-          image: bunten.local/security-candidate
+          image: oci-dir:${{ runner.temp }}/layout
           fail-build: false
           severity-cutoff: high
           only-fixed: false
@@ -62,7 +69,7 @@ jobs:
       - name: Reject high and critical findings with available fixes
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
         with:
-          image: bunten.local/security-candidate
+          image: oci-dir:${{ runner.temp }}/layout
           fail-build: true
           severity-cutoff: high
           only-fixed: true

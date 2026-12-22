@@ -51,4 +51,13 @@ When behavior or configuration changes, update `README.md` (it holds the configu
 
 ## CI and dependencies
 
-`.github/workflows/ci.yml` runs `bun run check` on Linux and macOS and builds and starts the container. `.github/workflows/security.yml` runs `bun audit` and scans the container. `.github/workflows/container.yml` runs on a `v*` tag that matches `package.json`'s version and is on `main` (or manually from `main` for an existing tag, which is how a tag is published after a workflow fix): it builds the multi-platform image once, pushes it by digest, starts it on both platforms, attests it, and only then adds the version tag in `ghcr.io`. It never replaces a published tag and publishes no `latest`. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates.
+`.github/workflows/ci.yml` runs `bun run check` on Linux and macOS and builds and starts the container image. `.github/workflows/security.yml` runs `bun audit` and scans the container. `.github/workflows/container.yml` runs on a `v*` tag that matches `package.json`'s version and is on `main` (or manually from `main` for an existing tag, which is how a tag is published after a workflow fix): it builds and starts each platform on a runner of that platform, merges the per-platform layouts with `bunko merge-layouts`, pushes the index by digest, attests it, and only then adds the version tag in `ghcr.io`. It never replaces a published tag and publishes no `latest`. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates for the first two. The base digest in `package.json` is updated by hand.
+
+## Container image
+
+There is no Dockerfile. The `bunko` key in `package.json` describes the image and [bunko](https://github.com/sakajunquality/bunko) builds it: compile mode with `build.aot`, which compiles bunten ahead of time into one executable (`/app/bunko-app`) on a distroless `nonroot` base. Consequences:
+
+- Ahead-of-time compilation cannot cross-compile, so every workflow builds a platform on a runner of that platform. The bunko version must be the same in every job of the publish workflow.
+- bunko has no `RUN`. The image cannot create directories, so its defaults must be writable in the base as uid 65532: `/home/nonroot/data` for `fs` storage and `/tmp/bunten-spool` for the spool.
+- `build.aotWarnings` is `error`: a compiler warning fails the build. Bun documents behavior differences for ahead-of-time executables (interpreted `eval`, read-only built-ins); the tests run under the JIT, so start the image when changing code that could be affected.
+- The Bun version is pinned three times and must stay equal: `packageManager` in `package.json`, `bun-version` in the workflows, and the runtime bunko embeds.
