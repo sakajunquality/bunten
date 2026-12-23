@@ -84,7 +84,9 @@ type UpstreamOpen =
   | { kind: "error"; reason: string };
 
 type MutableResult =
-  | { kind: "hit" | "miss" | "stale"; entry: CachedResponse }
+  | { kind: "hit" | "miss"; entry: CachedResponse }
+  /** The expired copy. `refused`: no fetch was made, for lack of capacity; otherwise the fetch failed. */
+  | { kind: "stale"; entry: CachedResponse; refused: boolean }
   | { kind: "gone"; status: number; negative: boolean }
   | { kind: "error"; reason: string }
   | { kind: "busy" };
@@ -459,7 +461,7 @@ export class Engine {
 
   private staleOrBusy(key: string): MutableResult {
     const stale = this.lru.get(key);
-    return stale ? { kind: "stale", entry: stale } : { kind: "busy" };
+    return stale ? { kind: "stale", entry: stale, refused: true } : { kind: "busy" };
   }
 
   private async fetchMutable(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult> {
@@ -503,15 +505,19 @@ export class Engine {
     // Seam: a persistent stale fallback (e.g. mutable responses also written
     // to object storage, overwritable) would be consulted here.
     const stale = this.lru.get(key);
-    if (stale) return { kind: "stale", entry: stale };
+    if (stale) return { kind: "stale", entry: stale, refused: false };
     return { kind: "error", reason: failure };
   }
 
   private verifyContext(adapter: Adapter): VerifyContext {
     return {
       fetchMutable: async (key, upstream, o) => {
-        const r = await this.getMutable(adapter, key, upstream, o?.forceRefresh ?? false);
-        if (r.kind === "busy") throw new OverloadedError();
+        const forceRefresh = o?.forceRefresh ?? false;
+        const r = await this.getMutable(adapter, key, upstream, forceRefresh);
+        // No capacity to fetch is not "no metadata". Nor is a refresh that was
+        // asked for and not made: the copy that comes back is the one the
+        // caller already found wanting.
+        if (r.kind === "busy" || (forceRefresh && r.kind === "stale" && r.refused)) throw new OverloadedError();
         return "entry" in r ? r.entry : null;
       },
     };

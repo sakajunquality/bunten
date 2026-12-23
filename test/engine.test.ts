@@ -716,6 +716,34 @@ describe("npm tarball integrity", () => {
     expect((await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz")).status).toBe(200);
   });
 
+  test("a metadata refresh refused for lack of capacity -> 503, not a failed verification", async () => {
+    let published = ["1.0.0"];
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const reg = registry({ serve: good, publishedVersions: () => published });
+    const up = upstream(async (req, path) => {
+      if (path !== "/blocker") return fetch(new Request(reg.url + path, { headers: req.headers }));
+      reached.resolve();
+      await gate.promise;
+      return Response.json({});
+    });
+    const t = makeApp(up.url, { env: { BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES: "1", BUNTEN_MUTABLE_FETCH_QUEUE: "0" } });
+    expect((await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz")).status).toBe(200); // the metadata is cached, without 2.0.0
+    published = ["1.0.0", "2.0.0"];
+    const blocker = t.get("/npm/blocker");
+    await reached.promise; // the refresh that would find 2.0.0 cannot be made
+
+    const r = await t.get("/npm/is-odd/-/is-odd-2.0.0.tgz");
+    expect(r.status).toBe(503);
+    expect(r.headers.get("retry-after")).toBe("1");
+    expect(t.app.metrics.integrityFailures.get({ ecosystem: "npm" })).toBe(0);
+    expect(t.storage.has("npm/tarballs/is-odd/is-odd-2.0.0.tgz")).toBe(false);
+
+    gate.resolve();
+    expect((await blocker).status).toBe(200);
+    expect((await t.get("/npm/is-odd/-/is-odd-2.0.0.tgz")).status).toBe(200);
+  });
+
   test("matching integrity is stored and served", async () => {
     const up = registry({ serve: good });
     const t = makeApp(up.url);
