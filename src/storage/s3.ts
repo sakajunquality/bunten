@@ -94,8 +94,11 @@ export class S3Storage implements Storage {
     try {
       size = (await file.stat()).size;
     } catch (e) {
-      // stat() throws S3Error on 404 as well as on real failures; disambiguate.
-      if (!(await file.exists())) return null;
+      // stat() throws on a 404 as on a real failure; Bun marks the 404 with
+      // the code NoSuchKey. The answer must come from this one request: asking
+      // again (exists()) could find an object that another pod, or a fill in
+      // this process, stored in between, and the miss would turn into an error.
+      if ((e as { code?: unknown } | null)?.code === "NoSuchKey") return null;
       throw e;
     }
     // Must return a stream: `new Response(S3File)` would become a 302 redirect.

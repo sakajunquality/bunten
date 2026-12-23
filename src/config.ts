@@ -17,6 +17,8 @@ export interface AdapterConfig {
 }
 
 export interface Config {
+  /** Things the operator should know about that do not stop startup. */
+  warnings: string[];
   host: string;
   port: number;
   storage: {
@@ -213,12 +215,56 @@ function denyObjectKey(key: string): string {
   return key;
 }
 
+const DEFAULT_PORT = 8080;
+
+/**
+ * The listen port. Kubernetes gives every pod a `<SERVICE>_PORT=tcp://<ip>:<port>`
+ * variable for each Service in its namespace, so a Service named "bunten" sets
+ * BUNTEN_PORT to a URL. That is not a setting: a port set in the pod spec
+ * replaces it. It is ignored with a warning instead of stopping every pod.
+ */
+function listenPort(env: Env, warnings: string[]): number {
+  const raw = env.BUNTEN_PORT;
+  // Spaces around the value and leading zeros have always been accepted.
+  const v = raw?.trim();
+  if (v === undefined || v === "") return DEFAULT_PORT;
+  if (isServiceLink(v, env)) {
+    warnings.push(
+      `BUNTEN_PORT is the address Kubernetes sets for a Service named "bunten", not a port. ` +
+        `Ignored, listening on ${DEFAULT_PORT}. Set enableServiceLinks: false in the pod spec to stop this warning.`,
+    );
+    return DEFAULT_PORT;
+  }
+  if (!/^\d+$/.test(v) || Number(v) > 65535) {
+    throw new Error(`BUNTEN_PORT must be a port number (0-65535), got ${JSON.stringify(raw)}`);
+  }
+  return Number(v);
+}
+
+/**
+ * Whether `v` is what Kubernetes puts into BUNTEN_PORT in every pod of a
+ * namespace that has a Service named "bunten": `<protocol>://<host>:<port>`,
+ * with the host and port it also puts into BUNTEN_SERVICE_HOST and
+ * BUNTEN_SERVICE_PORT. Only that exact value is recognized: any other URL in
+ * BUNTEN_PORT is somebody's mistake and must stop startup, not be skipped.
+ */
+function isServiceLink(v: string, env: Env): boolean {
+  const host = env.BUNTEN_SERVICE_HOST;
+  const port = env.BUNTEN_SERVICE_PORT;
+  if (!host || !port || !/^\d+$/.test(port)) return false;
+  const m = /^(tcp|udp|sctp):\/\/(.+):(\d+)$/.exec(v);
+  if (!m) return false;
+  // An IPv6 address is written in brackets in the URL and bare in the host variable.
+  return m[3] === port && (m[2] === host || m[2] === `[${host}]`);
+}
+
 export function loadConfig(env: Env = process.env): Config {
   const get = (k: string, d: string) => {
     const v = env[k];
     return v === undefined || v === "" ? d : v;
   };
   const opt = (k: string) => (env[k] ? env[k] : undefined);
+  const warnings: string[] = [];
   const adapters = new Set(list(get("BUNTEN_ADAPTERS", "npm,go")));
   for (const name of adapters) {
     if (!ADAPTER_NAMES.includes(name)) {
@@ -274,8 +320,9 @@ export function loadConfig(env: Env = process.env): Config {
   const mutableMaxFetchBytes = parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB"));
 
   return {
+    warnings,
     host: get("BUNTEN_HOST", "0.0.0.0"),
-    port: Number(get("BUNTEN_PORT", "8080")),
+    port: listenPort(env, warnings),
     storage: {
       kind: storageKind,
       fsRoot: get("BUNTEN_FS_ROOT", "./data"),
