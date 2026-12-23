@@ -1,0 +1,191 @@
+# bunten on Kubernetes with S3 storage: an example to start from, not a
+# finished setup. Replace the namespace, the bucket, the region and the labels
+# of your runner pods. See "Running on Kubernetes" in the README.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bunten
+  namespace: ci
+  # The storage credentials come from this service account, without a key:
+  # - EKS Pod Identity: associate it with an IAM role (nothing to write here).
+  # - EKS IRSA: annotate it with eks.amazonaws.com/role-arn.
+  # - GKE: grant the bucket roles to this Kubernetes service account.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bunten
+  namespace: ci
+  labels:
+    app.kubernetes.io/name: bunten
+spec:
+  # Stateless: objects are in the bucket. The metadata cache is per pod, so
+  # each replica fetches a package document once per BUNTEN_MUTABLE_TTL.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bunten
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bunten
+    spec:
+      serviceAccountName: bunten
+      # Not needed by bunten since v0.3.0, which ignores the BUNTEN_PORT that a
+      # Service named "bunten" injects. It keeps the warning out of the log.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: bunten
+      containers:
+        - name: bunten
+          # A version tag is never replaced. Pin the digest too if you want to:
+          # ghcr.io/sakajunquality/bunten:v0.3.0@sha256:...
+          image: ghcr.io/sakajunquality/bunten:v0.3.0
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: BUNTEN_STORAGE
+              value: s3
+            - name: BUNTEN_S3_BUCKET
+              value: my-ci-cache
+            - name: BUNTEN_S3_REGION
+              value: ap-northeast-1
+            - name: BUNTEN_S3_PREFIX
+              value: bunten/
+            # The policy is off unless set. Start in audit mode and look at
+            # bunten_policy_decisions_total before you enforce.
+            # - name: BUNTEN_DENY_OBJECT
+            #   value: policy/deny.txt
+            # - name: BUNTEN_MIN_RELEASE_AGE
+            #   value: 7d
+            # - name: BUNTEN_MIN_RELEASE_AGE_MODE
+            #   value: audit
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            # A starting point, not a measurement. Memory holds the metadata
+            # cache (BUNTEN_MUTABLE_CACHE_BYTES, 256MiB) and the metadata being
+            # fetched (BUNTEN_MUTABLE_FETCH_BUDGET_BYTES, 512MiB), plus the
+            # runtime and responses on their way to clients.
+            requests:
+              cpu: 250m
+              memory: 1Gi
+              ephemeral-storage: 3Gi
+            limits:
+              memory: 2Gi
+              ephemeral-storage: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Downloads are spooled in /tmp/bunten-spool before they are stored.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            # BUNTEN_SPOOL_MAX_BYTES (2GiB) and some room.
+            sizeLimit: 3Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bunten
+  namespace: ci
+  labels:
+    app.kubernetes.io/name: bunten
+spec:
+  selector:
+    app.kubernetes.io/name: bunten
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bunten
+  namespace: ci
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bunten
+---
+# Who may talk to bunten, and where bunten may go. bunten has no
+# authentication: anything that reaches port 8080 can read through it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bunten
+  namespace: ci
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bunten
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # The runner pods. Add your metrics scraper if it lives elsewhere.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci-runners
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The registries, the bucket and the token service, all over https. A
+    # NetworkPolicy matches addresses, not host names: to allow only these
+    # hosts, use your CNI's host name rules or an egress proxy.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+    # The credential service of the platform, if bunten uses one that is
+    # reached by address: the EKS Pod Identity agent (169.254.170.23, port 80),
+    # or the instance metadata service and the GKE metadata server
+    # (169.254.169.254, port 80). Whether a policy applies to these node-local
+    # addresses depends on the CNI.
+    # - to:
+    #     - ipBlock:
+    #         cidr: 169.254.170.23/32
+    #   ports:
+    #     - protocol: TCP
+    #       port: 80

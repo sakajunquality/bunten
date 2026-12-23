@@ -75,6 +75,8 @@ When behavior or configuration changes, update `README.md` (it holds the configu
 
 `.github/workflows/ci.yml` runs `bun run check` on Linux, and on macOS too for `main` and tags (a pull request does not wait for a macOS runner, and macOS is not a required check), and builds and starts the container image. `.github/workflows/security.yml` runs `bun audit` and scans the container. `.github/workflows/container.yml` runs on a `v*` tag that matches `package.json`'s version and is on `main` (or manually from `main` for an existing tag, which is how a tag is published after a workflow fix): it builds and starts each platform on a runner of that platform, merges the per-platform layouts with `bunko merge-layouts`, pushes the index by digest, attests it, and only then adds the version tag in `ghcr.io`. It never replaces a published tag and publishes no `latest`. Actions are pinned by commit SHA, dev dependencies by exact version, and the container base by digest; Dependabot proposes updates for the first two. The base digest in `package.json` is updated by hand.
 
+`examples/kubernetes/` holds example manifests that the README's "Running on Kubernetes" section describes. They name an image version: raise it in the release change, together with `package.json`. Validate them after a change (`kubeconform -strict`).
+
 ## Container image
 
 There is no Dockerfile. The `bunko` key in `package.json` describes the image and [bunko](https://github.com/sakajunquality/bunko) builds it: compile mode with `build.aot`, which compiles bunten ahead of time into one executable (`/app/bunko-app`) on a distroless `nonroot` base. Consequences:
