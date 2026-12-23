@@ -35,7 +35,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 ### Route classes
 
 - `immutable`: stored write-once in object storage. On a miss the body is streamed to a spool file while it is hashed, checked against the adapter's expected digest (npm tarballs only), put-if-absent into storage, and then served by reading it back from storage.
-- `mutable`: kept in a per-process LRU with a short TTL; the expired copy is served if upstream fails.
+- `mutable`: kept in a per-process LRU with a short TTL, as upstream sent it (gzip when upstream compresses). An expired copy is revalidated with upstream's ETag; the expired copy is served if upstream fails.
 - `passthrough`: relayed uncached (no route uses it yet).
 - `deny`: everything else.
 
@@ -44,7 +44,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - The upstream host comes from configuration, never from the request. No client header is forwarded upstream.
 - An adapter that sets `redirectHosts` has its upstream redirects followed by the engine one hop at a time, and only to the upstream's own host or a listed host. GitHub needs this because a release download redirects to a separate asset host. npm and Go do not set it and follow any redirect.
 - Cache keys are built from validated, normalized route components, never from raw client headers.
-- Upstream bytes are stored and served unchanged; metadata is not rewritten.
+- Upstream bytes are stored and served unchanged; metadata is not rewritten. A gzip mutable body is decoded once when it arrives, to see that it is whole and that its decoded size is within the fetch cap; after that it is decoded only as a stream for a client that does not accept gzip (a bounded number at a time, with the weak form of the ETag), and into memory, counted against the mutable fetch budget until the reader releases it, when a resolver has to read it. The client's `Accept-Encoding` is never forwarded and never part of a cache key.
 - An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
 - Only `GET` and `HEAD` are accepted.
 - Storage credentials never appear in logs or error messages, and reach a client only as a presigned URL in `redirect` serve mode. Requests for credentials refuse redirects. An endpoint that credential material is sent to must be https (or loopback).

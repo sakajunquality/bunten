@@ -144,6 +144,9 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
       } catch {
         last = { ok: false, reason: "package metadata is not valid JSON" };
         continue;
+      } finally {
+        // The bytes are not needed past the parse.
+        meta.release();
       }
       const dist = findDist(doc, tarballPath);
       if (!dist) {

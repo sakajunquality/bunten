@@ -839,14 +839,15 @@ describe("security", () => {
     const up = upstream(() => new Response("{}", { headers: { "content-type": "application/json" } }));
     const t = makeApp(up.url);
     await t.get("/npm/is-odd", {
-      headers: { authorization: "Bearer secret-token", cookie: "session=abc", "accept-encoding": "gzip, br", "x-forwarded-for": "1.2.3.4" },
+      headers: { authorization: "Bearer secret-token", cookie: "session=abc", "accept-encoding": "br, zstd", "x-forwarded-for": "1.2.3.4" },
     });
     expect(up.requests.length).toBe(1);
     const h = up.requests[0]!.headers;
     expect(h.get("authorization")).toBeNull();
     expect(h.get("cookie")).toBeNull();
     expect(h.get("x-forwarded-for")).toBeNull();
-    expect(h.get("accept-encoding")).toBe("identity");
+    // bunten's own choice for a mutable resource, whatever the client asked for.
+    expect(h.get("accept-encoding")).toBe("gzip");
   });
 
   test("upstream requests carry bunten's own User-Agent with the package version", async () => {
