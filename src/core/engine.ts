@@ -509,12 +509,14 @@ export class Engine {
           release = await this.mutableSlots.acquire();
         } catch (e) {
           if (!(e instanceof QueueFullError)) throw e;
-          return this.staleOrBusy(key);
+          return this.staleOrBusy(key, cached);
         }
         try {
           // Every client went away while waiting for the slot: fetch nothing.
-          if (abandoned()) return this.staleOrBusy(key);
-          return await this.fetchMutable(adapter, key, upstream);
+          if (abandoned()) return this.staleOrBusy(key, cached);
+          // `cached` is the copy this request found. It may be evicted while
+          // the request waits for the slot, and is still the one to fall back to.
+          return await this.fetchMutable(adapter, key, upstream, cached);
         } finally {
           release();
         }
@@ -523,15 +525,17 @@ export class Engine {
     );
   }
 
-  private staleOrBusy(key: string): MutableResult {
-    const stale = this.lru.get(key);
+  /** `seen`: a copy the caller holds, served if the cache has none any more. */
+  private staleOrBusy(key: string, seen?: CachedResponse): MutableResult {
+    const stale = this.lru.get(key) ?? seen;
     return stale ? { kind: "stale", entry: stale, refused: true } : { kind: "busy" };
   }
 
-  private async fetchMutable(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult> {
-    // The copy we hold, fresh or expired. With upstream's ETag it turns the
-    // fetch into a question: a 304 carries no body.
-    const prior = this.lru.get(key);
+  private async fetchMutable(adapter: Adapter, key: string, upstream: UpstreamRequest, seen?: CachedResponse): Promise<MutableResult> {
+    // The copy we hold, fresh or expired: the one in the cache now, or else
+    // the one the request found when it came in. With upstream's ETag it
+    // turns the fetch into a question: a 304 carries no body.
+    const prior = this.lru.get(key) ?? seen;
     let up = await this.openUpstream(adapter, upstream, { gzip: true, validator: prior?.validator });
     if (up.kind === "unchanged") {
       // A 304 confirms the copy only if it is for the ETag that was sent. One
@@ -544,6 +548,7 @@ export class Engine {
           fetchedAt: this.now(),
         };
         this.lru.set(key, entry, lruCost(key, entry));
+        this.negative.delete(key);
         return { kind: "revalidated", entry };
       }
       // A 304 about something else says nothing about our copy: fetch in full.
@@ -581,10 +586,13 @@ export class Engine {
         if (body.byteLength <= this.opts.mutableMaxEntryBytes) {
           this.lru.set(key, entry, lruCost(key, entry));
         }
+        // The resource exists: a "not found" remembered from before (a forced
+        // refresh looks past it) must not come back when this copy is gone.
+        this.negative.delete(key);
         return { kind: "miss", entry };
       } catch (e) {
         // Too much is being fetched at once: answer like a full queue.
-        if (e instanceof BudgetExceededError) return this.staleOrBusy(key);
+        if (e instanceof BudgetExceededError) return this.staleOrBusy(key, prior);
         this.opts.metrics.upstreamErrors.inc({ ecosystem: adapter.name });
         failure = errMsg(e);
       } finally {

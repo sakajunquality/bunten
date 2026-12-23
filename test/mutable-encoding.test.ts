@@ -16,6 +16,8 @@ afterEach(() => {
 });
 
 const JSON_TYPE = { "content-type": "application/json" };
+/** A request for the short ("install") form of an npm package document. */
+const SHORT = { headers: { accept: "application/vnd.npm.install-v1+json" } };
 const text = (s: string) => new TextEncoder().encode(s);
 const gzip = (s: string): Uint8Array<ArrayBuffer> => Bun.gzipSync(s);
 const bytesOf = async (r: Response): Promise<Uint8Array<ArrayBuffer>> => new Uint8Array(await r.arrayBuffer());
@@ -412,6 +414,42 @@ describe("an expired mutable copy is revalidated", () => {
     expect(r.headers.get("x-bunten-cache")).toBe("STALE");
     expect(await r.text()).toBe(DOC);
   });
+
+  test("the stale copy is served even if it was evicted while the request waited for a fetch slot", async () => {
+    const other = JSON.stringify({ name: "other", pad: Array.from({ length: 3000 }, (_, i) => i * 7919).join("-") });
+    let held: { release: () => void } | null = null;
+    let down = false;
+    const up = upstream(async (_req, path) => {
+      if (path === "/other") {
+        await new Promise<void>((release) => (held = { release }));
+        return new Response(gzip(other), { headers: { ...JSON_TYPE, "content-encoding": "gzip" } });
+      }
+      if (down) return new Response("down", { status: 503 });
+      return new Response(gzip(DOC), { headers: { ...JSON_TYPE, "content-encoding": "gzip", etag: 'W/"v1"' } });
+    });
+    const room = Math.max(gzip(DOC).byteLength, gzip(other).byteLength) + 600;
+    const t = makeApp(up.url, {
+      env: { BUNTEN_MUTABLE_TTL: "5m", BUNTEN_MUTABLE_CACHE_BYTES: String(room), BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES: "1" },
+    });
+    await t.get("/npm/is-odd");
+    down = true;
+    t.clock.now += 6 * 60_000;
+    // The only fetch slot is taken by another document.
+    const first = t.get("/npm/other");
+    while (held === null) await Bun.sleep(1);
+    // This request finds the expired copy and waits for the slot.
+    const pending = t.get("/npm/is-odd");
+    await Bun.sleep(5);
+    expect(up.requests.filter((r) => r.path === "/is-odd").length).toBe(1);
+    // The other document arrives and pushes the expired copy out.
+    (held as { release: () => void }).release();
+    expect((await first).status).toBe(200);
+    const r = await pending;
+    expect(up.requests.filter((x) => x.path === "/is-odd").length).toBe(2);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-bunten-cache")).toBe("STALE");
+    expect(await r.text()).toBe(DOC);
+  });
 });
 
 describe("npm verification reads gzip metadata", () => {
@@ -472,13 +510,28 @@ describe("npm verification reads gzip metadata", () => {
     const inner = registry({ versions: ["1.0.0"], etag: 'W/"a"' });
     const up = upstream((req, path) => (published ? fetch(inner.url + path, { headers: req.headers, decompress: false }) : new Response("not found", { status: 404 })));
     const t = makeApp(up.url, { env: { BUNTEN_NPM_NEGATIVE_TTL: "10m" } });
-    expect((await t.get("/npm/is-odd")).status).toBe(404);
-    expect((await t.get("/npm/is-odd")).headers.get("x-bunten-cache")).toBe("NEGATIVE");
+    // The short form of the document, which is the one a tarball is checked against.
+    expect((await t.get("/npm/is-odd", SHORT)).status).toBe(404);
+    expect((await t.get("/npm/is-odd", SHORT)).headers.get("x-bunten-cache")).toBe("NEGATIVE");
     published = true;
     // The remembered 404 does not answer for the forced look at upstream.
     const r = await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz");
     expect(r.status).toBe(200);
     expect(await bytesOf(r)).toEqual(tarball);
+  });
+
+  test("a document that was found replaces the remembered 404, also when it is too large to keep", async () => {
+    let published = false;
+    const inner = registry({ versions: ["1.0.0"], etag: 'W/"a"' });
+    const up = upstream((req, path) => (published ? fetch(inner.url + path, { headers: req.headers, decompress: false }) : new Response("not found", { status: 404 })));
+    // No document fits in the cache: only the negative entry could answer.
+    const t = makeApp(up.url, { env: { BUNTEN_NPM_NEGATIVE_TTL: "10m", BUNTEN_MUTABLE_MAX_ENTRY_BYTES: "16B" } });
+    expect((await t.get("/npm/is-odd", SHORT)).status).toBe(404);
+    published = true;
+    expect((await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz")).status).toBe(200);
+    const r = await t.get("/npm/is-odd", SHORT);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-bunten-cache")).toBe("MISS");
   });
 
   test("the decoded document is counted against the fetch budget until it has been read", async () => {
