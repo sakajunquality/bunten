@@ -843,18 +843,29 @@ describe("gcs storage (against a fake XML API endpoint)", () => {
 
   test("a missing bucket is an error, not a miss", async () => {
     const gone = fakeUpstream(() => new Response("<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist.</Message></Error>", { status: 404 }));
-    const bare = fakeUpstream(() => new Response("x".repeat(100_000), { status: 404 }));
+    const bare = fakeUpstream(() => new Response("not here", { status: 404 }));
     try {
       const st = new GcsStorage({ bucket: "my-bucket", endpoint: gone.url, credentials: tokens(["tok"]).credentials });
       await expect(st.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 NoSuchBucket");
-      // A 404 without an error code (not Cloud Storage itself) is still a miss; of its body only 8 KiB are looked at.
-      // A code cut off at that limit is an error, not "no code".
-      const cut = fakeUpstream(() => new Response(" ".repeat(8 * 1024 - 10) + "<Code>NoSuchBucket</Code>", { status: 404 }));
+      // A 404 without an error code (not Cloud Storage itself) is still a miss. Of a body only 8 KiB are looked at,
+      // and a longer one that shows no complete code there is an error, not "no code": the code may be cut off
+      // anywhere, or come later.
+      for (const padding of [8 * 1024 - 10, 8 * 1024 - 2, 8 * 1024, 100_000]) {
+        const cut = fakeUpstream(() => new Response("<Error>" + " ".repeat(padding - 7) + "<Code>NoSuchBucket</Code></Error>", { status: 404 }));
+        try {
+          const st3 = new GcsStorage({ bucket: "my-bucket", endpoint: cut.url, credentials: tokens(["tok"]).credentials });
+          await expect(st3.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 unreadable");
+        } finally {
+          cut.stop();
+        }
+      }
+      // A body of exactly the limit was seen whole.
+      const full = fakeUpstream(() => new Response("x".repeat(8 * 1024), { status: 404 }));
       try {
-        const st3 = new GcsStorage({ bucket: "my-bucket", endpoint: cut.url, credentials: tokens(["tok"]).credentials });
-        await expect(st3.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 unreadable");
+        const st4 = new GcsStorage({ bucket: "my-bucket", endpoint: full.url, credentials: tokens(["tok"]).credentials });
+        expect(await st4.get("go/m/@v/v1.0.0.zip")).toBeNull();
       } finally {
-        cut.stop();
+        full.stop();
       }
       const st2 = new GcsStorage({ bucket: "my-bucket", endpoint: bare.url, credentials: tokens(["tok"]).credentials });
       expect(await st2.get("go/m/@v/v1.0.0.zip")).toBeNull();
