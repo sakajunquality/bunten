@@ -19,12 +19,16 @@
  *     503 when full);
  *  3. the expected digest, if the route has one, is resolved BEFORE downloading;
  *  4. the upstream body is streamed to a spool file while being hashed, capped
- *     at maxObjectBytes;
+ *     at maxObjectBytes, and all spool files together at spoolMaxBytes;
  *  5. on digest match the spool file is put-if-absent into storage, and the
  *     spool file is always deleted;
  *  6. every waiter then serves the object by reading it back from storage, so
  *     the loser of a cross-pod put race serves the winner's bytes.
  * The client waits for the full download + verification (no progressive serving).
+ *
+ * A client that disconnects while its request waits for a slot does not start
+ * an upstream fetch, unless another client waits for the same key. A download
+ * that has started is finished and stored: the next client benefits from it.
  *
  * Content-encoding: bunten always asks upstream for `Accept-Encoding: identity`
  * and Bun's fetch transparently decodes any encoding upstream applies anyway.
@@ -38,6 +42,7 @@ import { randomUUID } from "node:crypto";
 import { open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { Storage, StoredObject } from "../storage/types.ts";
+import { BudgetExceededError, ByteBudget, type Reservation } from "./budget.ts";
 import { ByteLRU } from "./lru.ts";
 import type { CacheResult, Metrics } from "./metrics.ts";
 import { QueueFullError, Semaphore } from "./semaphore.ts";
@@ -56,11 +61,15 @@ export interface EngineOptions {
   maxMutableFetchBytes: number;
   maxConcurrentMutableFetches: number;
   maxMutableFetchQueue: number;
+  /** Byte budget for all mutable bodies being fetched at one time. */
+  mutableFetchBudgetBytes: number;
   /** Largest immutable upstream body accepted (streamed to the spool dir, not memory). */
   maxObjectBytes: number;
   maxConcurrentFills: number;
   maxFillQueue: number;
   spoolDir: string;
+  /** Byte budget for all spool files that exist at one time. */
+  spoolMaxBytes: number;
   upstreamTimeoutMs: number;
   serveMode: "stream" | "redirect";
   presignTtlSec: number;
@@ -75,7 +84,9 @@ type UpstreamOpen =
   | { kind: "error"; reason: string };
 
 type MutableResult =
-  | { kind: "hit" | "miss" | "stale"; entry: CachedResponse }
+  | { kind: "hit" | "miss"; entry: CachedResponse }
+  /** The expired copy. `refused`: no fetch was made, for lack of capacity; otherwise the fetch failed. */
+  | { kind: "stale"; entry: CachedResponse; refused: boolean }
   | { kind: "gone"; status: number; negative: boolean }
   | { kind: "error"; reason: string }
   | { kind: "busy" };
@@ -104,6 +115,8 @@ export class Engine {
   private readonly mutableFlights = new SingleFlight<MutableResult>();
   private readonly fillSlots: Semaphore;
   private readonly mutableSlots: Semaphore;
+  private readonly spoolBudget: ByteBudget;
+  private readonly mutableBudget: ByteBudget;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
 
@@ -111,6 +124,8 @@ export class Engine {
     this.lru = new ByteLRU(opts.mutableCacheBytes);
     this.fillSlots = new Semaphore(opts.maxConcurrentFills, opts.maxFillQueue);
     this.mutableSlots = new Semaphore(opts.maxConcurrentMutableFetches, opts.maxMutableFetchQueue);
+    this.spoolBudget = new ByteBudget(opts.spoolMaxBytes);
+    this.mutableBudget = new ByteBudget(opts.mutableFetchBudgetBytes);
     this.fetchImpl = opts.fetch ?? fetch;
     this.now = opts.now ?? Date.now;
     ensureSpoolDir(opts.spoolDir);
@@ -159,7 +174,7 @@ export class Engine {
     this.count(labels, "miss");
     // Singleflight sits outside the semaphore: followers of the same key wait
     // for the leader without consuming a fill slot.
-    const r = await this.immutableFlights.do(route.key, () => this.fillWithSlot(adapter, route, labels));
+    const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, abandoned), req.signal);
     switch (r.kind) {
       case "stored": {
         // Always serve what storage holds: if another pod won the put race,
@@ -173,22 +188,30 @@ export class Engine {
       case "error":
         return textResponse(502, `bad gateway: ${r.reason}`, "MISS");
       case "busy":
+        // Counted per request: every client that shares the refused fill gets
+        // the 503. A client that left while it waited was not turned away.
+        if (!req.signal.aborted) this.opts.metrics.overloadRejections.inc(labels);
         return busyResponse();
     }
   }
 
-  private async fillWithSlot(adapter: Adapter, route: Extract<Route, { class: "immutable" }>, labels: Labels): Promise<FillResult> {
+  private async fillWithSlot(
+    adapter: Adapter,
+    route: Extract<Route, { class: "immutable" }>,
+    abandoned: () => boolean,
+  ): Promise<FillResult> {
     let release: () => void;
     try {
       release = await this.fillSlots.acquire();
     } catch (e) {
-      if (e instanceof QueueFullError) {
-        this.opts.metrics.overloadRejections.inc(labels);
-        return { kind: "busy" };
-      }
+      if (e instanceof QueueFullError) return { kind: "busy" };
       throw e;
     }
     try {
+      // Every client that asked for this key went away while it waited for the
+      // slot: do not download for nobody. (A client that joins in this instant
+      // gets the 503 and retries.)
+      if (abandoned()) return { kind: "busy" };
       return await this.fillImmutable(adapter, route);
     } finally {
       release();
@@ -199,7 +222,15 @@ export class Engine {
     // Resolve the expected digest before downloading anything (fail early).
     let expected: Extract<ExpectedDigest, { ok: true }> | null = null;
     if (route.expectedDigest) {
-      const d = await route.expectedDigest(this.verifyContext(adapter));
+      let d: ExpectedDigest;
+      try {
+        d = await route.expectedDigest(this.verifyContext(adapter));
+      } catch (e) {
+        // The metadata could not be fetched for lack of capacity: that is an
+        // overload (503, retry), not a failed verification.
+        if (e instanceof OverloadedError) return { kind: "busy" };
+        throw e;
+      }
       if (!d.ok) return this.verificationFailed(adapter, route.key, d.reason);
       expected = d;
     }
@@ -212,11 +243,15 @@ export class Engine {
     if (up.kind === "error") return up;
 
     const spoolPath = join(this.opts.spoolDir, `${randomUUID()}.part`);
+    // Held until the spool file is deleted.
+    const hold = this.spoolBudget.open();
+    const file = { created: false };
     try {
       let digest: string | null;
       try {
-        digest = await this.spool(up.res, spoolPath, expected?.algorithm ?? null);
+        digest = await this.spool(up.res, spoolPath, expected?.algorithm ?? null, hold, file);
       } catch (e) {
+        if (e instanceof BudgetExceededError) return { kind: "busy" };
         this.opts.metrics.upstreamErrors.inc({ ecosystem: adapter.name });
         return { kind: "error", reason: errMsg(e) };
       }
@@ -234,23 +269,53 @@ export class Engine {
       }
       return { kind: "stored" };
     } finally {
-      await unlink(spoolPath).catch(() => {});
+      // The bytes stay reserved if a file that was created could not be
+      // deleted: they are still on disk.
+      const deleted =
+        !file.created ||
+        (await unlink(spoolPath).then(
+          () => true,
+          (e) => (e as NodeJS.ErrnoException).code === "ENOENT",
+        ));
+      if (deleted) hold.release();
+      else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
   }
 
   /**
    * Stream a response body to `path`, hashing it incrementally and enforcing
    * maxObjectBytes. Returns the lowercase hex digest (or null if no algorithm).
+   *
+   * The bytes are reserved in the spool budget through `hold`: all at once when
+   * upstream announces the length, otherwise chunk by chunk. A body that does
+   * not fit throws BudgetExceededError. `file.created` is set once the file exists.
    */
-  private async spool(res: Response, path: string, algorithm: DigestAlgorithm | null): Promise<string | null> {
+  private async spool(
+    res: Response,
+    path: string,
+    algorithm: DigestAlgorithm | null,
+    hold: Reservation,
+    file: { created: boolean },
+  ): Promise<string | null> {
     const max = this.opts.maxObjectBytes;
     const declared = declaredLength(res);
     if (declared !== null && declared > max) {
       await res.body?.cancel().catch(() => {});
       throw new Error(`upstream body too large (${declared} > ${max} bytes)`);
     }
+    if (declared !== null && !hold.grow(declared)) {
+      await res.body?.cancel().catch(() => {});
+      throw new BudgetExceededError("the spool");
+    }
     const hasher = algorithm ? new Bun.CryptoHasher(algorithm) : null;
-    const fh = await open(path, "wx");
+    let fh;
+    try {
+      fh = await open(path, "wx");
+    } catch (e) {
+      await res.body?.cancel().catch(() => {});
+      throw e;
+    }
+    file.created = true;
     try {
       if (res.body) {
         const reader = res.body.getReader();
@@ -261,6 +326,12 @@ export class Engine {
             if (done) break;
             total += value.byteLength;
             if (total > max) throw new Error(`upstream body too large (> ${max} bytes)`);
+            if (declared !== null) {
+              // Only the announced length is reserved.
+              if (total > declared) throw new Error("upstream body longer than its Content-Length");
+            } else if (!hold.grow(value.byteLength)) {
+              throw new BudgetExceededError("the spool");
+            }
             hasher?.update(value);
             let off = 0;
             while (off < value.byteLength) {
@@ -322,7 +393,7 @@ export class Engine {
     req: Request,
     labels: Labels,
   ): Promise<Response> {
-    const r = await this.getMutable(adapter, route.key, route.upstream, false);
+    const r = await this.getMutable(adapter, route.key, route.upstream, false, req.signal);
     switch (r.kind) {
       case "hit":
       case "miss":
@@ -343,12 +414,20 @@ export class Engine {
         return textResponse(502, `bad gateway: ${r.reason}`, "MISS");
       case "busy":
         this.count(labels, "miss");
-        this.opts.metrics.overloadRejections.inc(labels);
+        // A client that left while it waited was not turned away for lack of capacity.
+        if (!req.signal.aborted) this.opts.metrics.overloadRejections.inc(labels);
         return busyResponse();
     }
   }
 
-  private async getMutable(adapter: Adapter, key: string, upstream: UpstreamRequest, forceRefresh: boolean): Promise<MutableResult> {
+  /** `signal` is the client's, or absent when the fetch is part of a fill. */
+  private async getMutable(
+    adapter: Adapter,
+    key: string,
+    upstream: UpstreamRequest,
+    forceRefresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<MutableResult> {
     const cached = this.lru.get(key);
     if (cached && !forceRefresh && this.now() - cached.fetchedAt < this.opts.mutableTtlMs) {
       return { kind: "hit", entry: cached };
@@ -358,21 +437,31 @@ export class Engine {
       if (neg !== null) return { kind: "gone", status: neg, negative: true };
     }
 
-    return this.mutableFlights.do(key, async () => {
-      let release: () => void;
-      try {
-        release = await this.mutableSlots.acquire();
-      } catch (e) {
-        if (!(e instanceof QueueFullError)) throw e;
-        const stale = this.lru.get(key);
-        return stale ? { kind: "stale", entry: stale } : { kind: "busy" };
-      }
-      try {
-        return await this.fetchMutable(adapter, key, upstream);
-      } finally {
-        release();
-      }
-    });
+    return this.mutableFlights.do(
+      key,
+      async (abandoned) => {
+        let release: () => void;
+        try {
+          release = await this.mutableSlots.acquire();
+        } catch (e) {
+          if (!(e instanceof QueueFullError)) throw e;
+          return this.staleOrBusy(key);
+        }
+        try {
+          // Every client went away while waiting for the slot: fetch nothing.
+          if (abandoned()) return this.staleOrBusy(key);
+          return await this.fetchMutable(adapter, key, upstream);
+        } finally {
+          release();
+        }
+      },
+      signal,
+    );
+  }
+
+  private staleOrBusy(key: string): MutableResult {
+    const stale = this.lru.get(key);
+    return stale ? { kind: "stale", entry: stale, refused: true } : { kind: "busy" };
   }
 
   private async fetchMutable(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult> {
@@ -385,8 +474,11 @@ export class Engine {
     }
     let failure: string;
     if (up.kind === "ok") {
+      // Covers the body while it is fetched. Afterwards it is either in the
+      // LRU, which has its own budget, or lives only as long as its responses.
+      const hold = this.mutableBudget.open();
       try {
-        const body = await readCapped(up.res, this.opts.maxMutableFetchBytes);
+        const body = await readCapped(up.res, this.opts.maxMutableFetchBytes, hold);
         const entry: CachedResponse = {
           status: 200,
           body,
@@ -399,8 +491,12 @@ export class Engine {
         }
         return { kind: "miss", entry };
       } catch (e) {
+        // Too much is being fetched at once: answer like a full queue.
+        if (e instanceof BudgetExceededError) return this.staleOrBusy(key);
         this.opts.metrics.upstreamErrors.inc({ ecosystem: adapter.name });
         failure = errMsg(e);
+      } finally {
+        hold.release();
       }
     } else {
       failure = up.reason;
@@ -409,14 +505,19 @@ export class Engine {
     // Seam: a persistent stale fallback (e.g. mutable responses also written
     // to object storage, overwritable) would be consulted here.
     const stale = this.lru.get(key);
-    if (stale) return { kind: "stale", entry: stale };
+    if (stale) return { kind: "stale", entry: stale, refused: false };
     return { kind: "error", reason: failure };
   }
 
   private verifyContext(adapter: Adapter): VerifyContext {
     return {
       fetchMutable: async (key, upstream, o) => {
-        const r = await this.getMutable(adapter, key, upstream, o?.forceRefresh ?? false);
+        const forceRefresh = o?.forceRefresh ?? false;
+        const r = await this.getMutable(adapter, key, upstream, forceRefresh);
+        // No capacity to fetch is not "no metadata". Nor is a refresh that was
+        // asked for and not made: the copy that comes back is the one the
+        // caller already found wanting.
+        if (r.kind === "busy" || (forceRefresh && r.kind === "stale" && r.refused)) throw new OverloadedError();
         return "entry" in r ? r.entry : null;
       },
     };
@@ -561,6 +662,9 @@ export class Engine {
 
 // -------------------------------------------------------------------- utilities
 
+/** A fetch made for a fill was refused for lack of capacity (a queue or a budget). */
+class OverloadedError extends Error {}
+
 export function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
   if (!ifNoneMatch) return false;
   const norm = (t: string) => t.trim().replace(/^W\//, "");
@@ -611,7 +715,7 @@ function textResponse(status: number, msg: string, cache: string): Response {
 }
 
 function busyResponse(): Response {
-  return new Response("service busy: too many concurrent upstream fetches, retry later\n", {
+  return new Response("service busy: upstream fetch capacity is in use, retry later\n", {
     status: 503,
     headers: { "content-type": "text/plain; charset=utf-8", "retry-after": RETRY_AFTER_SEC, "cache-control": "no-store" },
   });
@@ -636,12 +740,20 @@ function declaredLength(res: Response): number | null {
 /**
  * Read a (mutable) response body fully into memory, failing above `max` bytes.
  * With a trustworthy Content-Length the body is read into one preallocated buffer.
+ * The bytes are reserved through `hold` before they are allocated or kept; a
+ * body that does not fit in the budget throws BudgetExceededError. A body
+ * without a trustworthy length is reserved twice, because its chunks and the
+ * joined copy exist together at the end.
  */
-async function readCapped(res: Response, max: number): Promise<Uint8Array> {
+async function readCapped(res: Response, max: number, hold: Reservation): Promise<Uint8Array> {
   const declared = declaredLength(res);
   if (declared !== null && declared > max) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`upstream body too large (${declared} > ${max} bytes)`);
+  }
+  if (declared !== null && !hold.grow(declared)) {
+    await res.body?.cancel().catch(() => {});
+    throw new BudgetExceededError("the mutable fetch budget");
   }
   if (!res.body) return new Uint8Array(0);
   const reader = res.body.getReader();
@@ -666,6 +778,7 @@ async function readCapped(res: Response, max: number): Promise<Uint8Array> {
       if (done) break;
       total += value.byteLength;
       if (total > max) throw new Error(`upstream body too large (> ${max} bytes)`);
+      if (!hold.grow(2 * value.byteLength)) throw new BudgetExceededError("the mutable fetch budget");
       chunks.push(value);
     }
     const out = new Uint8Array(total);

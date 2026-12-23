@@ -44,7 +44,7 @@ export class Metrics {
   readonly integrityFailures = new Counter("bunten_integrity_failures_total", "Immutable objects rejected by ingest verification.");
   readonly bytesServed = new Counter("bunten_bytes_served_total", "Response body bytes served to clients.");
   readonly storageErrors = new Counter("bunten_storage_errors_total", "Failed writes of verified objects to storage.");
-  readonly overloadRejections = new Counter("bunten_overload_rejections_total", "Requests answered 503 because the upstream-fetch wait queue was full.");
+  readonly overloadRejections = new Counter("bunten_overload_rejections_total", "Requests answered 503 because a fetch queue or a byte budget (spool, mutable fetches) was full.");
 
   render(): string {
     return [this.requests, this.cache, this.upstreamErrors, this.integrityFailures, this.bytesServed, this.storageErrors, this.overloadRejections]

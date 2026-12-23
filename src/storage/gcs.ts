@@ -92,8 +92,12 @@ export class GcsStorage implements Storage {
       }));
       if (!res.ok) {
         const code = await errorCode(res);
-        // Only a missing object is a miss. A missing bucket, for one, is an
-        // error: treating it as a miss would download from upstream for nothing.
+        // A missing object is a miss. A 404 with another code (a missing
+        // bucket, for one) is an error: treating it as a miss would download
+        // from upstream for nothing. A 404 whose body was read to its end and
+        // holds no code is taken as a miss: if it were an error, an endpoint
+        // that answers that way would make every uncached request fail, and a
+        // real fault still shows at the PUT.
         if (res.status === 404 && (code === "NoSuchKey" || code === "")) return null;
         throw new Error(`GCS GET failed: ${res.status} ${code}`.trim());
       }
@@ -135,22 +139,35 @@ export class GcsStorage implements Storage {
   }
 }
 
-/** The `<Code>` of an XML API error, for logs. Reads a bounded part of the body. */
+/**
+ * The `<Code>` of an XML API error. Reads a bounded part of the body. The
+ * answer is `""` (no code) only when the whole body was seen and holds none;
+ * a body that is longer than the limit or could not be read to its end, and
+ * shows no complete code, is `"unreadable"`.
+ */
 async function errorCode(res: Response): Promise<string> {
   let text = "";
+  let whole = true;
   const reader = res.body?.getReader();
   if (reader) {
     const decoder = new TextDecoder();
+    let seen = 0;
     try {
-      while (text.length < ERROR_BODY_BYTES) {
+      // One read past the limit tells a body that ends there from a longer one.
+      while (seen <= ERROR_BODY_BYTES) {
         const { done, value } = await reader.read();
         if (done) break;
-        text += decoder.decode(value, { stream: true });
+        const room = ERROR_BODY_BYTES - seen;
+        seen += value.byteLength;
+        text += decoder.decode(value.subarray(0, room), { stream: true });
       }
+      whole = seen <= ERROR_BODY_BYTES;
     } catch {
       // A failed or timed-out read leaves whatever arrived.
+      whole = false;
     }
     await reader.cancel().catch(() => {});
   }
-  return /<Code>([A-Za-z0-9]{1,100})<\/Code>/.exec(text)?.[1] ?? "";
+  const code = /<Code>([A-Za-z0-9]{1,100})<\/Code>/.exec(text)?.[1];
+  return code ?? (whole ? "" : "unreadable");
 }
