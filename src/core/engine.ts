@@ -182,7 +182,9 @@ const MAX_PENDING_STORES = 64;
 /**
  * Lookups in storage that were given up for their time and have still not
  * ended (storage takes no signal to stop one). With this many, storage is not
- * asked for mutable bodies until some have ended.
+ * asked for mutable bodies until some have ended. Lookups that are under way
+ * at that moment can still be given up, so the number that have not ended is
+ * at most this plus the mutable fetches that run at one time.
  */
 const MAX_ABANDONED_LOOKUPS = 16;
 
@@ -831,6 +833,8 @@ export class Engine {
     let obj: StoredObject | null;
     let waiting = true;
     let abandoned = false;
+    // Asked again: lookups may have been given up while the HEAD was under way.
+    if (this.abandonedLookups >= MAX_ABANDONED_LOOKUPS) return null;
     const pending = this.opts.storage.get(storeKey);
     // If the deadline wins, the lookup goes on without us: it is counted
     // until it ends, and an object that still arrives is let go.
