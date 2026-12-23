@@ -88,9 +88,11 @@ Other behaviour:
    the object is gone on read-back, the client gets 502.
 
 The client waits for the full download and check before the first byte
-arrives. Spool disk use is at most `BUNTEN_SPOOL_MAX_BYTES` (2GiB by default).
-With the `fs` backend the copy into storage is written next to the stored
-objects, outside that budget. Give the spool its own size-limited volume. At startup
+arrives. The spool files of a running bunten use at most
+`BUNTEN_SPOOL_MAX_BYTES` (2GiB by default). Not counted: files left by a run
+that crashed, until they are deleted, and other processes that share the
+directory. With the `fs` backend the copy into storage is written next to the
+stored objects, outside that budget. Give the spool its own size-limited volume. At startup
 bunten deletes leftover spool files from a crashed run: only regular files
 named `<uuid>.part` that are more than an hour old, nothing else in the
 directory.
@@ -102,7 +104,9 @@ by `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` with a queue of
 `BUNTEN_MUTABLE_FETCH_QUEUE`. When the queue is full, bunten serves a stale
 copy if it has one, and otherwise answers 503. The bodies being fetched at one
 time also share a byte budget, `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` (512MiB by
-default), with the same answer when it is full. A request whose client has
+default), with the same answer when it is full. A body without a usable
+Content-Length counts twice, because it is held as chunks and as the joined
+copy. A request whose client has
 disconnected while it waited is not fetched. Memory for mutable responses is
 that budget plus the LRU, plus one exception: a response too large for the LRU
 (over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES`) stays in memory until its clients have
@@ -360,7 +364,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched; held in memory |
 | `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
 | `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
-| `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |
+| `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least twice `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |
 | `BUNTEN_MAX_OBJECT_BYTES` | `512MiB` | Largest immutable upstream body; spooled to disk, not memory |
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |

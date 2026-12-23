@@ -132,6 +132,8 @@ async function tokenRequest(
   form: Record<string, string>,
   what: string,
   headers: Record<string, string> = {},
+  /** Secrets sent outside the form (in a header), removed from error messages as well. */
+  headerSecrets: readonly string[] = [],
 ): Promise<AccessToken> {
   const res = await credentialFetch(
     deps,
@@ -143,7 +145,7 @@ async function tokenRequest(
     },
     TIMEOUT_MS,
   );
-  const doc = await readJson(res, what, SECRET_FIELDS.map((f) => form[f]).filter((v) => v !== undefined));
+  const doc = await readJson(res, what, [...SECRET_FIELDS.map((f) => form[f]).filter((v) => v !== undefined), ...headerSecrets]);
   return accessToken(doc.access_token, doc.expires_in, deps.now(), what);
 }
 
@@ -351,7 +353,9 @@ function externalAccount(deps: CredentialDeps, doc: Doc, what: string, scope: st
   const readSubjectToken = subjectTokenReader(deps, doc.credential_source, what);
   const clientId = optStr(doc, "client_id", what);
   const clientSecret = optStr(doc, "client_secret", what);
-  if (doc.workforce_pool_user_project !== undefined) throw new Error(`${what}: workforce pools (workforce_pool_user_project) are not supported`);
+  if (doc.workforce_pool_user_project !== undefined || audience.includes("/workforcePools/")) {
+    throw new Error(`${what}: workforce pools are not supported`);
+  }
   // The file may ask for a shorter (or longer) impersonated token than the default hour.
   let lifetimeSec: number | undefined;
   if (doc.service_account_impersonation !== undefined) {
@@ -376,11 +380,15 @@ function externalAccount(deps: CredentialDeps, doc: Doc, what: string, scope: st
         subject_token: await readSubjectToken(),
         subject_token_type: subjectTokenType,
       };
-      const headers: Record<string, string> =
-        clientId !== undefined && clientSecret !== undefined
-          ? { authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}` }
-          : {};
-      const federated = await tokenRequest(deps, tokenUrl, form, "security token exchange", headers);
+      const basic = clientId !== undefined && clientSecret !== undefined ? Buffer.from(`${clientId}:${clientSecret}`).toString("base64") : null;
+      const federated = await tokenRequest(
+        deps,
+        tokenUrl,
+        form,
+        "security token exchange",
+        basic !== null ? { authorization: `Basic ${basic}` } : {},
+        basic !== null && clientSecret !== undefined ? [basic, clientSecret] : [],
+      );
       return impersonationUrl ? impersonate(deps, impersonationUrl, federated.token, scope, { lifetimeSec }) : federated;
     },
   };

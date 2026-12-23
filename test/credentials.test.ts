@@ -568,6 +568,40 @@ describe("Google Workload Identity Federation (external_account)", () => {
     expect(err!.message).toBe("security token exchange failed: 400 invalid_grant: cannot parse [redacted]");
   });
 
+  test("secrets echoed in an encoded form, or sent in a header, are removed too", async () => {
+    const subject = "tok+en/with=chars&more<";
+    const doc = { ...WIF, client_id: "client-id", client_secret: "client-secret-value" };
+    const t = fakeDeps(
+      ADC_ENV,
+      (c) =>
+        json(
+          {
+            error: "invalid_grant",
+            // As it was sent in the form, percent-encoded, and the header's secret in both of its forms.
+            error_description: `raw ${c.body.split("subject_token=")[1]!.split("&")[0]} pct ${encodeURIComponent(subject)} sec client-secret-value hdr ${c.headers.get("authorization")!.slice(6)}`,
+          },
+          400,
+        ),
+      { ...adc(doc), "/var/run/secrets/tokens/gcp-ksa/token": subject },
+    );
+    const err = await (await selectGcpSource(t.deps)).load().then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).toBe("security token exchange failed: 400 invalid_grant: raw [redacted] pct [redacted] sec [redacted] hdr [redacted]");
+  });
+
+  test("an XML-escaped token in an STS error is removed", async () => {
+    const t = fakeDeps(IRSA_ENV, () => new Response("<Error><Code>InvalidIdentityToken</Code><Message>bad a&amp;b&lt;c-token-value</Message></Error>", { status: 400 }), {
+      [IRSA_ENV.AWS_WEB_IDENTITY_TOKEN_FILE]: "a&b<c-token-value",
+    });
+    const err = await selectAwsSource(t.deps)!.load().then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err!.message).toBe("sts:AssumeRoleWithWebIdentity failed: 400 InvalidIdentityToken: bad [redacted]");
+  });
+
   test("client_id and client_secret are sent as basic authentication", async () => {
     const t = fakeDeps(ADC_ENV, () => json(TOKEN_OK), { ...adc({ ...WIF, client_id: "cid", client_secret: "cs" }), "/var/run/secrets/tokens/gcp-ksa/token": "jwt" });
     await (await selectGcpSource(t.deps)).load();
@@ -584,6 +618,7 @@ describe("Google Workload Identity Federation (external_account)", () => {
     [{ credential_source: { file: "/t", format: { type: "xml" } } }, /unsupported credential_source.format.type/],
     [{ credential_source: undefined }, /missing credential_source/],
     [{ workforce_pool_user_project: "p" }, /workforce pools/],
+    [{ audience: "//iam.googleapis.com/locations/global/workforcePools/pool/providers/p" }, /workforce pools/],
     [{ service_account_impersonation: { token_lifetime_seconds: 60 } }, /token_lifetime_seconds must be an integer from 600 to 43200/],
     [{ service_account_impersonation: { token_lifetime_seconds: "600" } }, /token_lifetime_seconds/],
     [{ audience: undefined }, /missing audience/],
@@ -805,7 +840,7 @@ describe("gcs storage (against a fake XML API endpoint)", () => {
     try {
       const st = new GcsStorage({ bucket: "my-bucket", endpoint: gone.url, credentials: tokens(["tok"]).credentials });
       await expect(st.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 NoSuchBucket");
-      // A 404 without an error code (not Cloud Storage itself) is still a miss; the large body is not read to the end.
+      // A 404 without an error code (not Cloud Storage itself) is still a miss; of its body only 8 KiB are looked at.
       const st2 = new GcsStorage({ bucket: "my-bucket", endpoint: bare.url, credentials: tokens(["tok"]).credentials });
       expect(await st2.get("go/m/@v/v1.0.0.zip")).toBeNull();
     } finally {

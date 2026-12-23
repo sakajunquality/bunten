@@ -180,13 +180,14 @@ export function loadConfig(env: Env = process.env): Config {
     throw new Error(`BUNTEN_SERVE_MODE must be stream or redirect (got ${serveMode})`);
   }
 
-  // A budget must hold at least one body of the largest accepted size. The
-  // default grows with that size; an explicit value that is too small is an error.
-  const budget = (name: string, floor: string, largest: number, largestName: string) => {
+  // A budget must hold one body of the largest accepted size, or no such body
+  // could ever be fetched. The default grows with that size; an explicit value
+  // that is too small is an error.
+  const budget = (name: string, floor: string, least: number, leastName: string) => {
     const v = opt(name);
-    if (v === undefined) return Math.max(parseBytes(floor), largest);
+    if (v === undefined) return Math.max(parseBytes(floor), least);
     const n = parseBytes(v);
-    if (n < largest) throw new Error(`${name} must be at least ${largestName} (${largest} bytes), got ${v}`);
+    if (n < least) throw new Error(`${name} must be at least ${leastName} (${least} bytes), got ${v}`);
     return n;
   };
   const maxObjectBytes = parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB"));
@@ -217,7 +218,8 @@ export function loadConfig(env: Env = process.env): Config {
     mutableCacheBytes: parseBytes(get("BUNTEN_MUTABLE_CACHE_BYTES", "256MiB")),
     mutableMaxEntryBytes: parseBytes(get("BUNTEN_MUTABLE_MAX_ENTRY_BYTES", "32MiB")),
     mutableMaxFetchBytes,
-    mutableFetchBudgetBytes: budget("BUNTEN_MUTABLE_FETCH_BUDGET_BYTES", "512MiB", mutableMaxFetchBytes, "BUNTEN_MUTABLE_MAX_FETCH_BYTES"),
+    // Twice: a body without a usable Content-Length is held as chunks and as the joined copy.
+    mutableFetchBudgetBytes: budget("BUNTEN_MUTABLE_FETCH_BUDGET_BYTES", "512MiB", 2 * mutableMaxFetchBytes, "twice BUNTEN_MUTABLE_MAX_FETCH_BYTES"),
     maxConcurrentMutableFetches: positiveInt("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", get("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", "16"), 1),
     mutableFetchQueue: positiveInt("BUNTEN_MUTABLE_FETCH_QUEUE", get("BUNTEN_MUTABLE_FETCH_QUEUE", "1024"), 0),
     maxObjectBytes,

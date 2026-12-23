@@ -92,8 +92,11 @@ export class GcsStorage implements Storage {
       }));
       if (!res.ok) {
         const code = await errorCode(res);
-        // Only a missing object is a miss. A missing bucket, for one, is an
-        // error: treating it as a miss would download from upstream for nothing.
+        // A missing object is a miss. A 404 with another code (a missing
+        // bucket, for one) is an error: treating it as a miss would download
+        // from upstream for nothing. A 404 without any code is taken as a miss:
+        // if it were an error, an endpoint that answers that way would make
+        // every uncached request fail, and a real fault still shows at the PUT.
         if (res.status === 404 && (code === "NoSuchKey" || code === "")) return null;
         throw new Error(`GCS GET failed: ${res.status} ${code}`.trim());
       }
@@ -141,11 +144,14 @@ async function errorCode(res: Response): Promise<string> {
   const reader = res.body?.getReader();
   if (reader) {
     const decoder = new TextDecoder();
+    let left = ERROR_BODY_BYTES;
     try {
-      while (text.length < ERROR_BODY_BYTES) {
+      while (left > 0) {
         const { done, value } = await reader.read();
         if (done) break;
-        text += decoder.decode(value, { stream: true });
+        const part = value.subarray(0, left);
+        left -= part.byteLength;
+        text += decoder.decode(part, { stream: true });
       }
     } catch {
       // A failed or timed-out read leaves whatever arrived.

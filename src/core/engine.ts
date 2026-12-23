@@ -261,8 +261,13 @@ export class Engine {
       }
       return { kind: "stored" };
     } finally {
-      await unlink(spoolPath).catch(() => {});
-      hold.release();
+      // The bytes stay reserved if the file could not be deleted: they are still on disk.
+      const deleted = await unlink(spoolPath).then(
+        () => true,
+        (e) => (e as NodeJS.ErrnoException).code === "ENOENT",
+      );
+      if (deleted) hold.release();
+      else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
   }
 
@@ -385,7 +390,8 @@ export class Engine {
         return textResponse(502, `bad gateway: ${r.reason}`, "MISS");
       case "busy":
         this.count(labels, "miss");
-        this.opts.metrics.overloadRejections.inc(labels);
+        // A client that left while it waited was not turned away for lack of capacity.
+        if (!req.signal.aborted) this.opts.metrics.overloadRejections.inc(labels);
         return busyResponse();
     }
   }
@@ -703,7 +709,9 @@ function declaredLength(res: Response): number | null {
  * Read a (mutable) response body fully into memory, failing above `max` bytes.
  * With a trustworthy Content-Length the body is read into one preallocated buffer.
  * The bytes are reserved through `hold` before they are allocated or kept; a
- * body that does not fit in the budget throws BudgetExceededError.
+ * body that does not fit in the budget throws BudgetExceededError. A body
+ * without a trustworthy length is reserved twice, because its chunks and the
+ * joined copy exist together at the end.
  */
 async function readCapped(res: Response, max: number, hold: Reservation): Promise<Uint8Array> {
   const declared = declaredLength(res);
@@ -738,7 +746,7 @@ async function readCapped(res: Response, max: number, hold: Reservation): Promis
       if (done) break;
       total += value.byteLength;
       if (total > max) throw new Error(`upstream body too large (> ${max} bytes)`);
-      if (!hold.grow(value.byteLength)) throw new BudgetExceededError("the mutable fetch budget");
+      if (!hold.grow(2 * value.byteLength)) throw new BudgetExceededError("the mutable fetch budget");
       chunks.push(value);
     }
     const out = new Uint8Array(total);

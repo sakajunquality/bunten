@@ -114,12 +114,21 @@ export function secureUrl(value: string, what: string): string {
 
 /**
  * Remove secrets from text that comes from a credential service before it goes
- * into an error message: an endpoint could echo what it was sent.
+ * into an error message: an endpoint could echo what it was sent, as it is or
+ * percent-, form- or XML-encoded.
  */
 export function redact(text: string, secrets: readonly (string | undefined)[]): string {
   let out = text;
   for (const s of secrets) {
-    if (s !== undefined && s.length >= 8) out = out.split(s).join("[redacted]");
+    if (s === undefined || s.length < 8) continue;
+    const forms = new Set([s, s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")]);
+    try {
+      forms.add(encodeURIComponent(s));
+      forms.add(new URLSearchParams({ v: s }).toString().slice(2));
+    } catch {
+      // Not encodable (a lone surrogate): the other forms still apply.
+    }
+    for (const f of forms) out = out.split(f).join("[redacted]");
   }
   return out;
 }
