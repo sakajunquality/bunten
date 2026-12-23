@@ -47,6 +47,21 @@ describe("listen port", () => {
     // No Service variables beside it: the URL did not come from Kubernetes.
     expect(() => loadConfig({ BUNTEN_PORT: "tcp://172.20.12.34:8080" })).toThrow(/BUNTEN_PORT must be a port number/);
     expect(() => loadConfig({ BUNTEN_PORT: "tcp://172.20.12.34:8080", BUNTEN_SERVICE_HOST: "172.20.12.34" })).toThrow(/BUNTEN_PORT must be a port number/);
+    // Not the text Kubernetes writes for these addresses and ports.
+    for (const [url, host, port] of [
+      ["tcp://fd00::1:9000", "fd00::1", "9000"],
+      ["tcp://[10.0.0.1]:8080", "10.0.0.1", "8080"],
+      ["tcp://bunten.svc:8080", "bunten.svc", "8080"],
+      ["tcp://999.999.999.999:8080", "999.999.999.999", "8080"],
+      ["tcp://10.0.0:8080", "10.0.0", "8080"],
+      ["tcp://[1:2]:8080", "1:2", "8080"],
+      ["tcp://[:::]:8080", ":::", "8080"],
+      ["tcp://10.0.0.1:0", "10.0.0.1", "0"],
+      ["tcp://10.0.0.1:70000", "10.0.0.1", "70000"],
+      ["tcp://10.0.0.1:080", "10.0.0.1", "080"],
+    ] as const) {
+      expect(() => loadConfig({ BUNTEN_PORT: url, BUNTEN_SERVICE_HOST: host, BUNTEN_SERVICE_PORT: port })).toThrow(/BUNTEN_PORT must be a port number/);
+    }
     for (const v of [
       "https://127.0.0.1:9443",
       "http://172.20.12.34:8080",

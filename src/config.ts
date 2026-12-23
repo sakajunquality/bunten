@@ -3,6 +3,7 @@
  * `bun run src/main.ts` works with no configuration (fs storage in ./data).
  */
 
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRepo } from "./adapters/github.ts";
@@ -244,18 +245,21 @@ function listenPort(env: Env, warnings: string[]): number {
 /**
  * Whether `v` is what Kubernetes puts into BUNTEN_PORT in every pod of a
  * namespace that has a Service named "bunten": `<protocol>://<host>:<port>`,
- * with the host and port it also puts into BUNTEN_SERVICE_HOST and
- * BUNTEN_SERVICE_PORT. Only that exact value is recognized: any other URL in
- * BUNTEN_PORT is somebody's mistake and must stop startup, not be skipped.
+ * built from the cluster IP and the port it also puts into
+ * BUNTEN_SERVICE_HOST and BUNTEN_SERVICE_PORT. Only that exact text is
+ * recognized: any other URL in BUNTEN_PORT is somebody's mistake and must stop
+ * startup, not be skipped.
  */
 function isServiceLink(v: string, env: Env): boolean {
   const host = env.BUNTEN_SERVICE_HOST;
   const port = env.BUNTEN_SERVICE_PORT;
-  if (!host || !port || !/^\d+$/.test(port)) return false;
-  const m = /^(tcp|udp|sctp):\/\/(.+):(\d+)$/.exec(v);
-  if (!m) return false;
-  // An IPv6 address is written in brackets in the URL and bare in the host variable.
-  return m[3] === port && (m[2] === host || m[2] === `[${host}]`);
+  if (!host || !port) return false;
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return false;
+  // The host is an IP address. An IPv6 address, and only that, is in brackets in the URL.
+  const family = isIP(host);
+  if (family === 0) return false;
+  const address = family === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+  return ["tcp", "udp", "sctp"].some((protocol) => v === `${protocol}://${address}`);
 }
 
 export function loadConfig(env: Env = process.env): Config {
