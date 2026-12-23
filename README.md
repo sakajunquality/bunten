@@ -378,7 +378,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
 | `BUNTEN_HOST` | `0.0.0.0` | Listen address |
-| `BUNTEN_PORT` | `8080` | Listen port |
+| `BUNTEN_PORT` | `8080` | Listen port. Kubernetes sets `BUNTEN_PORT=tcp://<ip>:<port>` in every pod of a namespace that has a Service named `bunten`. That exact value (it agrees with `BUNTEN_SERVICE_HOST` and `BUNTEN_SERVICE_PORT`) is ignored with a warning; set `enableServiceLinks: false` in the pod spec to avoid it. Anything else that is not a port number stops startup |
 | `BUNTEN_ADAPTERS` | `npm,go` | Enabled adapters: `npm`, `go`, `github`. An unknown name stops startup |
 | `BUNTEN_NPM_UPSTREAM` | `https://registry.npmjs.org` | npm upstream base URL |
 | `BUNTEN_GO_UPSTREAM` | `https://proxy.golang.org` | Go upstream base URL |
@@ -636,6 +636,10 @@ it in `src/server.ts`.
   request for it fetches its own copy.
 - **A started upstream fetch is not cancelled** when its clients disconnect.
   Only requests still waiting for a slot are dropped.
+- **A missing S3 bucket looks like a miss.** S3 answers a `HEAD` for a key in
+  a bucket that does not exist the same way as for a missing key. With a
+  wrong `BUNTEN_S3_BUCKET` every request is fetched from upstream and then
+  fails with `502` when it cannot be stored.
 - **Nothing cloud-specific has run against a real cloud.** The S3 and GCS
   backends, the conditional writes and every credential source (IRSA, EKS Pod
   Identity, the instance metadata service, the Google metadata server, Workload

@@ -4,6 +4,7 @@ import { createApp } from "./server.ts";
 import { createStorage } from "./storage/index.ts";
 
 const config = loadConfig();
+for (const w of config.warnings) console.warn(`[bunten] warning: ${w}`);
 const leftovers = await prepareSpoolDir(config.spoolDir);
 if (leftovers > 0) console.log(`[bunten] removed ${leftovers} leftover file(s) from spool dir ${config.spoolDir}`);
 const storage = createStorage(config.storage);
