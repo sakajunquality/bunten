@@ -48,13 +48,17 @@ export interface Config {
   /** Concurrent mutable upstream fetches, and how many may wait for a slot. */
   maxConcurrentMutableFetches: number;
   mutableFetchQueue: number;
+  /** Memory budget for all mutable bodies being fetched at one time. */
+  mutableFetchBudgetBytes: number;
   /** Largest immutable upstream body accepted (streamed to the spool dir, not memory). */
   maxObjectBytes: number;
   /** Concurrent immutable fills (upstream downloads), and how many may wait for a slot. */
   maxConcurrentFills: number;
   fillQueue: number;
-  /** Where immutable downloads are spooled. Worst case: maxConcurrentFills × maxObjectBytes. */
+  /** Where immutable downloads are spooled. */
   spoolDir: string;
+  /** Disk budget for all spool files that exist at one time. */
+  spoolMaxBytes: number;
   upstreamTimeoutMs: number;
   npm: AdapterConfig;
   go: AdapterConfig;
@@ -176,6 +180,18 @@ export function loadConfig(env: Env = process.env): Config {
     throw new Error(`BUNTEN_SERVE_MODE must be stream or redirect (got ${serveMode})`);
   }
 
+  // A budget must hold at least one body of the largest accepted size. The
+  // default grows with that size; an explicit value that is too small is an error.
+  const budget = (name: string, floor: string, largest: number, largestName: string) => {
+    const v = opt(name);
+    if (v === undefined) return Math.max(parseBytes(floor), largest);
+    const n = parseBytes(v);
+    if (n < largest) throw new Error(`${name} must be at least ${largestName} (${largest} bytes), got ${v}`);
+    return n;
+  };
+  const maxObjectBytes = parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB"));
+  const mutableMaxFetchBytes = parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB"));
+
   return {
     host: get("BUNTEN_HOST", "0.0.0.0"),
     port: Number(get("BUNTEN_PORT", "8080")),
@@ -200,13 +216,15 @@ export function loadConfig(env: Env = process.env): Config {
     mutableTtlMs: parseDuration(get("BUNTEN_MUTABLE_TTL", "5m")),
     mutableCacheBytes: parseBytes(get("BUNTEN_MUTABLE_CACHE_BYTES", "256MiB")),
     mutableMaxEntryBytes: parseBytes(get("BUNTEN_MUTABLE_MAX_ENTRY_BYTES", "32MiB")),
-    mutableMaxFetchBytes: parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB")),
+    mutableMaxFetchBytes,
+    mutableFetchBudgetBytes: budget("BUNTEN_MUTABLE_FETCH_BUDGET_BYTES", "512MiB", mutableMaxFetchBytes, "BUNTEN_MUTABLE_MAX_FETCH_BYTES"),
     maxConcurrentMutableFetches: positiveInt("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", get("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", "16"), 1),
     mutableFetchQueue: positiveInt("BUNTEN_MUTABLE_FETCH_QUEUE", get("BUNTEN_MUTABLE_FETCH_QUEUE", "1024"), 0),
-    maxObjectBytes: parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB")),
+    maxObjectBytes,
     maxConcurrentFills: positiveInt("BUNTEN_MAX_CONCURRENT_FILLS", get("BUNTEN_MAX_CONCURRENT_FILLS", "16"), 1),
     fillQueue: positiveInt("BUNTEN_FILL_QUEUE", get("BUNTEN_FILL_QUEUE", "256"), 0),
     spoolDir: get("BUNTEN_SPOOL_DIR", join(tmpdir(), "bunten-spool")),
+    spoolMaxBytes: budget("BUNTEN_SPOOL_MAX_BYTES", "2GiB", maxObjectBytes, "BUNTEN_MAX_OBJECT_BYTES"),
     upstreamTimeoutMs: parseDuration(get("BUNTEN_UPSTREAM_TIMEOUT", "60s")),
     npm: {
       enabled: adapters.has("npm"),

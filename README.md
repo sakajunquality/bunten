@@ -70,12 +70,16 @@ Other behaviour:
    leader and use no fill slot.
 2. **A fill slot.** The leader takes a slot from a global semaphore
    (`BUNTEN_MAX_CONCURRENT_FILLS`). If `BUNTEN_FILL_QUEUE` requests are already
-   waiting, it answers `503` with `Retry-After: 1`.
+   waiting, it answers `503` with `Retry-After: 1`. If every client that asked
+   for the key has disconnected by the time a slot is free, nothing is
+   downloaded. A download that has started is always finished and stored.
 3. **Expected digest.** For npm tarballs, the digest is resolved from metadata
    before anything is downloaded.
 4. **Spool to disk.** The upstream body is streamed to a temp file in
    `BUNTEN_SPOOL_DIR` and hashed on the way. Memory use per fill is one chunk.
-   A body over `BUNTEN_MAX_OBJECT_BYTES` is aborted.
+   A body over `BUNTEN_MAX_OBJECT_BYTES` is aborted. All spool files together
+   stay within `BUNTEN_SPOOL_MAX_BYTES`; a fill that does not fit answers `503`
+   with `Retry-After: 1`.
 5. **Store.** If the digest matches, the spool file is `putIfAbsent`-ed into
    storage. The spool file is always deleted afterwards. If the storage write
    fails, the client gets 502; bunten never serves from the spool.
@@ -84,9 +88,9 @@ Other behaviour:
    the object is gone on read-back, the client gets 502.
 
 The client waits for the full download and check before the first byte
-arrives. Worst-case spool disk use is `BUNTEN_MAX_CONCURRENT_FILLS` ×
-`BUNTEN_MAX_OBJECT_BYTES` (16 × 512MiB = 8GiB by default); with the `fs` backend the copy into storage
-briefly doubles that. Give the spool its own size-limited volume. At startup
+arrives. Spool disk use is at most `BUNTEN_SPOOL_MAX_BYTES` (2GiB by default).
+With the `fs` backend the copy into storage is written next to the stored
+objects, outside that budget. Give the spool its own size-limited volume. At startup
 bunten deletes leftover spool files from a crashed run: only regular files
 named `<uuid>.part` that are more than an hour old, nothing else in the
 directory.
@@ -96,10 +100,13 @@ Mutable responses are fetched into memory, capped by
 the body goes into a single preallocated buffer. Concurrent fetches are limited
 by `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` with a queue of
 `BUNTEN_MUTABLE_FETCH_QUEUE`. When the queue is full, bunten serves a stale
-copy if it has one, and otherwise answers 503. The limit is a count, not a byte
-budget: worst-case memory for in-flight mutable fetches is
-`BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` × `BUNTEN_MUTABLE_MAX_FETCH_BYTES`
-(16 × 128MiB = 2GiB by default), on top of the LRU.
+copy if it has one, and otherwise answers 503. The bodies being fetched at one
+time also share a byte budget, `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` (512MiB by
+default), with the same answer when it is full. A request whose client has
+disconnected while it waited is not fetched. Memory for mutable responses is
+that budget plus the LRU, plus one exception: a response too large for the LRU
+(over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES`) stays in memory until its clients have
+received it, and that time is not limited.
 
 ### Route tables
 
@@ -264,7 +271,8 @@ these counters:
 - `bunten_integrity_failures_total{ecosystem}`
 - `bunten_bytes_served_total{ecosystem,class}`
 - `bunten_storage_errors_total{ecosystem}`
-- `bunten_overload_rejections_total{ecosystem,class}`
+- `bunten_overload_rejections_total{ecosystem,class}`: requests answered 503
+  because a fetch queue or a byte budget was full
 
 ### GitHub Releases
 
@@ -352,10 +360,12 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched; held in memory |
 | `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
 | `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
+| `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |
 | `BUNTEN_MAX_OBJECT_BYTES` | `512MiB` | Largest immutable upstream body; spooled to disk, not memory |
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
 | `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/tmp/bunten-spool` in the image) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
+| `BUNTEN_SPOOL_MAX_BYTES` | `2GiB` | Disk for all spool files that exist at one time (then 503 + `Retry-After`). At least `BUNTEN_MAX_OBJECT_BYTES`; the default grows to that value |
 | `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
 
 Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
@@ -573,6 +583,11 @@ it in `src/server.ts`.
   code has a marked place for this in `Engine.getMutable`.
 - **No upstream revalidation.** bunten does not send `If-None-Match` to
   upstream; an expired mutable entry is simply fetched again.
+- **Slow clients can hold large mutable responses in memory.** A mutable
+  response over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` is not cached, so each request
+  fetches its own copy and keeps it until the client has read it.
+- **A started upstream fetch is not cancelled** when its clients disconnect.
+  Only requests still waiting for a slot are dropped.
 - **Nothing cloud-specific has run against a real cloud.** The S3 and GCS
   backends, the conditional writes and every credential source (IRSA, EKS Pod
   Identity, the instance metadata service, the Google metadata server, Workload

@@ -28,7 +28,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 
 - `src/main.ts` starts `Bun.serve`; `src/server.ts` filters methods, serves `/healthz` and `/metrics`, and routes by path prefix (`/npm/`, `/go/`, `/github/`) to an adapter. `src/config.ts` reads `BUNTEN_*` environment variables.
 - `src/adapters/{npm,go,github}.ts` each export an adapter: a fixed upstream and a `classify(path, headers)` function that maps a request to a route. A path that matches no pattern is denied. The `github` adapter is off by default and serves only the repositories in `BUNTEN_GITHUB_REPOS`.
-- `src/core/engine.ts` turns a route into a response. `src/core/` also holds singleflight, the semaphores, the byte-bounded LRU, spool-directory handling, metrics and path validation.
+- `src/core/engine.ts` turns a route into a response. `src/core/` also holds singleflight, the semaphores, the byte budgets, the byte-bounded LRU, spool-directory handling, metrics and path validation.
 - `src/storage/{memory,fs,s3,gcs}.ts` implement one `Storage` interface (`get`, `putIfAbsent`, optional `presignGet` and `checkCredentials`).
 - `src/credentials/{aws,gcp}.ts` obtain short-lived storage credentials without an SDK (IRSA, EKS Pod Identity, IMDSv2; Google ADC including Workload Identity Federation and the metadata server). `refresh.ts` caches and renews them. Tests replace `fetch`, the clock and file reads through `CredentialDeps`; they never contact a real credential service.
 
@@ -48,7 +48,7 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
 - Only `GET` and `HEAD` are accepted.
 - Storage credentials never appear in logs or error messages, and reach a client only as a presigned URL in `redirect` serve mode. Requests for credentials refuse redirects. An endpoint that credential material is sent to must be https (or loopback).
-- Memory per immutable fill stays bounded regardless of object size. Mutable fetches are held in memory and bounded by a size cap and a concurrency limit.
+- Memory per immutable fill stays bounded regardless of object size, and all spool files together stay within a disk budget. Mutable fetches are held in memory and bounded by a size cap, a concurrency limit and a shared byte budget. A budget is reserved before bytes are written or kept, and given back when they are gone.
 
 When behavior or configuration changes, update `README.md` (it holds the configuration reference and the "Not implemented yet" list) and, if a trust boundary moves, `SECURITY.md`.
 
