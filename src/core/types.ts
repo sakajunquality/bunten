@@ -21,12 +21,19 @@ export interface UpstreamRequest {
 /** A cached upstream response for a mutable resource (kept in memory). */
 export interface CachedResponse {
   status: number;
+  /** The body as upstream sent it: gzip-compressed when `encoding` says so. */
   body: Uint8Array;
+  /** Content-Encoding of `body`. Absent for a body that is not encoded. */
+  encoding?: "gzip";
+  /** Size of the decoded body, measured when a gzip body was fetched. Absent for a body that is not encoded. */
+  decodedSize?: number;
   /** Selected upstream headers forwarded to clients (content-type, last-modified, cache-control). */
   headers: Record<string, string>;
   /** ETag served to clients (upstream's, or a content hash if upstream sent none). */
   etag: string;
-  /** Epoch millis when this copy was fetched from upstream. */
+  /** Upstream's own ETag, sent back as If-None-Match to ask whether this copy is still current. */
+  validator?: string;
+  /** Epoch millis when this copy was fetched from upstream, or last confirmed by it. */
   fetchedAt: number;
 }
 
@@ -59,18 +66,38 @@ export type ReleaseTime = { ok: true; publishedAt: unknown } | { ok: false; reas
  */
 export type ReleaseTimeResolver = (ctx: VerifyContext, version: string) => Promise<ReleaseTime>;
 
+/** A mutable resource as a resolver reads it. */
+export interface MutableDocument {
+  /**
+   * The cached copy the document is read from: the same object for as long as
+   * that copy is unchanged. A resolver may remember by it what it found in the
+   * document, and then need not read it again.
+   */
+  copy: object;
+  /**
+   * The decoded body, or null if it cannot be decoded. The bytes may be a copy
+   * made for this reader and counted against a budget until `release()`. If
+   * there is no room for them, this rejects, and the request is answered as
+   * an overload.
+   */
+  read(): Promise<Uint8Array | null>;
+  /** Give the bytes back. Call it once they have been read (parsed), whatever came of it. */
+  release(): void;
+}
+
 /** Hooks an ingest-digest resolver may use (e.g. to look up package metadata). */
 export interface VerifyContext {
   /**
    * Fetch a mutable resource through the normal mutable cache.
    * `forceRefresh` skips a fresh in-memory copy and goes to upstream.
-   * Returns null if the resource cannot be obtained.
+   * Returns null if the resource cannot be obtained. The caller releases
+   * the document it gets.
    */
   fetchMutable(
     key: string,
     upstream: UpstreamRequest,
     opts?: { forceRefresh?: boolean },
-  ): Promise<CachedResponse | null>;
+  ): Promise<MutableDocument | null>;
 }
 
 export type DigestAlgorithm = "sha512" | "sha384" | "sha256" | "sha1";

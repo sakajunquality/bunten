@@ -32,7 +32,7 @@ path into one of four classes. Any path it does not recognise is denied.
 | Class         | Behaviour |
 | ------------- | --------- |
 | `immutable`   | Stored once in object storage and never overwritten. After that the object never goes upstream again. |
-| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). If upstream fails, bunten serves the expired copy (stale-if-error). |
+| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). An expired copy is checked against upstream with its ETag and fetched again only if it changed. If upstream fails, bunten serves the expired copy (stale-if-error). |
 | `passthrough` | Relayed and not cached. No route uses it yet. |
 | `deny`        | Returns 404. Only `GET` and `HEAD` are allowed anywhere; other methods get 405. |
 
@@ -44,11 +44,19 @@ Other behaviour:
   misses for the same key in one process share a single upstream fetch
   (singleflight). Across pods, write-once storage makes duplicate fetches
   harmless.
-- **Conditional requests.** bunten answers `If-None-Match` itself with 304 and
-  does not revalidate upstream. For `immutable` objects the ETag is derived
-  from the storage key, because the bytes under a key never change. For
-  `mutable` responses it is upstream's ETag, or a content hash if upstream
-  sent none.
+- **Conditional requests from clients.** bunten answers `If-None-Match` itself
+  with 304. For `immutable` objects the ETag is derived from the storage key,
+  because the bytes under a key never change. For `mutable` responses it is
+  upstream's ETag, or a hash of the stored bytes if upstream sent none. A
+  document that is held as gzip and sent decoded carries the weak form of
+  that ETag (`W/"..."`), because it is the same document in other bytes.
+- **Revalidation toward upstream.** When a `mutable` copy has expired and came
+  with an ETag, bunten sends that ETag upstream as `If-None-Match`. A 304
+  keeps the copy for another TTL and transfers no body; the response carries
+  `x-bunten-cache: REVALIDATED`. A 304 that names another ETag confirms
+  nothing, and the document is fetched in full. `Last-Modified` and
+  `Cache-Control` of a 304 replace those of the copy. A copy without an ETag
+  is fetched again in full.
 - **Negative caching.** Upstream 404/410 answers can be cached for a short
   time. This is on by default for Go (1 min), because `GOPROXY=<bunten>,direct`
   makes repeated misses common, and for GitHub release assets (1 min).
@@ -115,7 +123,10 @@ named `<uuid>.part` that are more than an hour old, nothing else in the
 directory.
 
 Mutable responses are fetched into memory, capped by
-`BUNTEN_MUTABLE_MAX_FETCH_BYTES`. When upstream sends a usable Content-Length,
+`BUNTEN_MUTABLE_MAX_FETCH_BYTES`. They are fetched and kept as gzip when
+upstream compresses (see [Content-encoding](#content-encoding)), and every
+size limit for mutable responses counts the bytes as stored. When upstream
+sends a usable Content-Length,
 the body goes into a single preallocated buffer. Concurrent fetches are limited
 by `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` with a queue of
 `BUNTEN_MUTABLE_FETCH_QUEUE`. When the queue is full, bunten serves a stale
@@ -162,16 +173,46 @@ and all spellings share one stored object. Tag and asset names keep their case.
 
 ### Content-encoding
 
-bunten always sends `Accept-Encoding: identity` upstream. Bun's `fetch` also
-decodes any encoding that upstream applies anyway. As a result:
+The client's `Accept-Encoding` is never forwarded, and the cache key never
+depends on it. bunten chooses what it asks upstream for:
 
-- cached bytes are always the identity-encoded body;
-- the cache key never depends on the client's `Accept-Encoding`;
-- upstream's `Content-Encoding` and `Content-Length` are never forwarded, and
-  bunten sets its own `Content-Length`.
+- **Immutable objects** (tarballs, module zips, release assets) are fetched
+  with `Accept-Encoding: identity`, stored and served as they are. They are
+  compressed formats already.
+- **Mutable responses** (package documents, version lists) are fetched with
+  `Accept-Encoding: gzip` and kept exactly as upstream sent them, compressed.
+  An npm package document is several megabytes of JSON and about a tenth of
+  that as gzip: `next` is 26 MB against 2 MB in the short install form. That
+  is what crosses the NAT gateway, and what the memory cache has to hold.
 
-Responses to clients are not compressed. This costs bandwidth on large npm
-packuments, which is cheap inside a cluster.
+A gzip body is decoded once when it arrives, and the output is thrown away.
+This shows that it is a whole gzip stream and how large it is decoded. A body
+that does not decode, or decodes to more than
+`BUNTEN_MUTABLE_MAX_FETCH_BYTES`, is an upstream error (502) and is not
+cached: a few kilobytes of gzip can decode to gigabytes.
+
+A mutable response that is held as gzip is served in one of two ways:
+
+- A client that accepts gzip (npm, pnpm, Bun and the go command all do) gets
+  the stored bytes with `Content-Encoding: gzip`.
+- For any other client the body is decoded as it is sent, a piece at a time,
+  so no decoded copy of the document is held. At most 8 such responses are
+  being sent at one time; a ninth request is answered `503` with
+  `Retry-After`. This path is for a request made by hand, not for a package
+  manager.
+
+Every mutable response carries `Vary: Accept, Accept-Encoding`: what is sent
+depends on the client's `Accept-Encoding`, and for an npm package document on
+its `Accept`. If upstream answers without compression, the response is stored
+and served uncompressed; bunten does not compress by itself. An encoding
+other than gzip was not asked for and is treated as an upstream error.
+
+To check an npm tarball, bunten has to read the package document, so it
+decodes it in memory. The decoded bytes are taken from
+`BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until the document has been parsed, and a
+request that finds no room there is answered `503`. The string and the
+objects the parser makes are not counted; at most
+`BUNTEN_MAX_CONCURRENT_FILLS` documents are being parsed at one time.
 
 ## Usage
 
@@ -287,7 +328,8 @@ docker run -p 8080:8080 -v bunten-data:/home/nonroot ghcr.io/sakajunquality/bunt
 these counters and gauges:
 
 - `bunten_requests_total{ecosystem,class,status}`
-- `bunten_cache_results_total{ecosystem,class,result=hit|miss|stale|negative}`
+- `bunten_cache_results_total{ecosystem,class,result=hit|miss|revalidated|stale|negative}`:
+  `revalidated` is an expired mutable copy that upstream confirmed with a 304
 - `bunten_upstream_errors_total{ecosystem}`
 - `bunten_integrity_failures_total{ecosystem}`
 - `bunten_bytes_served_total{ecosystem,class}`
@@ -759,9 +801,9 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_SERVE_MODE` | `stream` | `stream` serves immutable hits through bunten. `redirect` sends a 302 to a presigned URL (S3 only; other backends, including `gcs`, fall back to `stream`) |
 | `BUNTEN_PRESIGN_TTL` | `15m` | Lifetime of presigned URLs |
 | `BUNTEN_MUTABLE_TTL` | `5m` | How long a mutable response stays fresh |
-| `BUNTEN_MUTABLE_CACHE_BYTES` | `256MiB` | Total memory budget for the mutable LRU |
-| `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` | `32MiB` | Largest mutable response kept in the LRU (larger ones are served but not cached) |
-| `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched; held in memory |
+| `BUNTEN_MUTABLE_CACHE_BYTES` | `256MiB` | Total memory budget for the mutable LRU. Counts bytes as stored (gzip when upstream compresses) |
+| `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` | `32MiB` | Largest mutable response kept in the LRU, as stored (larger ones are served but not cached) |
+| `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched, as it arrives; held in memory. Also the largest size a gzip body may decode to |
 | `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
 | `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
 | `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least twice `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |
@@ -1019,8 +1061,9 @@ it in `src/server.ts`.
 - **Mutable responses live only in memory.** They are not also written to
   object storage as a stale fallback, so a restarted pod has no stale copy. The
   code has a marked place for this in `Engine.getMutable`.
-- **No upstream revalidation.** bunten does not send `If-None-Match` to
-  upstream; an expired mutable entry is simply fetched again.
+- **Revalidation needs an ETag and a copy in memory.** bunten does not use
+  `If-Modified-Since`, and a copy that was evicted, or lost with a restarted
+  pod, is fetched again in full.
 - **Slow clients can hold mutable responses in memory.** A body being sent to
   a client is outside the memory budgets until the client has read it. A
   response over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` is also not cached, so each
@@ -1041,7 +1084,10 @@ it in `src/server.ts`.
 - AWS: no shared config or credentials files, profiles, SSO or
   `credential_process`. Google: no AWS-, executable- or certificate-sourced
   Workload Identity Federation.
-- No compression of responses to clients.
+- bunten does not compress by itself. A mutable response that upstream sent
+  uncompressed is stored and served uncompressed.
+- The decoded package document is not kept: checking several tarballs of one
+  package decodes and parses its document once per tarball.
 - No `passthrough` routes yet.
 - Singleflight, the semaphores and the queues are per process only. There is
   no coordination across pods.

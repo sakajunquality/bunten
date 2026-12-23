@@ -59,7 +59,7 @@ function labelString(labels: Labels): string {
   return parts.length ? `{${parts.join(",")}}` : "";
 }
 
-export type CacheResult = "hit" | "miss" | "stale" | "negative";
+export type CacheResult = "hit" | "miss" | "revalidated" | "stale" | "negative";
 
 export class Metrics {
   readonly requests = new Counter("bunten_requests_total", "Requests by ecosystem, class and response status.");

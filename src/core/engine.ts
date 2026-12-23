@@ -41,12 +41,21 @@
  * an upstream fetch, unless another client waits for the same key. A download
  * that has started is finished and stored: the next client benefits from it.
  *
- * Content-encoding: bunten always asks upstream for `Accept-Encoding: identity`
- * and Bun's fetch transparently decodes any encoding upstream applies anyway.
- * So cached bytes are always the identity-encoded upstream body, the cache key
- * is independent of the client's Accept-Encoding, and bunten never forwards
- * upstream's Content-Encoding / Content-Length headers (it sets its own length).
- * Responses to clients are currently uncompressed.
+ * Content-encoding. Immutable objects are fetched with `Accept-Encoding:
+ * identity` (Bun's fetch decodes whatever upstream applies anyway), stored and
+ * served as they are. Mutable responses are fetched with `Accept-Encoding:
+ * gzip` and kept exactly as they arrive, compressed: a package document is
+ * several megabytes of JSON and a tenth of that as gzip, on the wire from
+ * upstream and in the LRU. A gzip body is decoded once when it arrives, to see
+ * that it is whole and how large it is decoded; the decoded size has the same
+ * cap as a fetched body. A client that accepts gzip gets the stored bytes; for
+ * any other client they are decoded as a stream, a bounded number of such
+ * streams at a time. The cache key does not depend on the client's
+ * Accept-Encoding.
+ *
+ * Revalidation. An expired mutable copy that came with an ETag is not fetched
+ * again: upstream is asked with If-None-Match, and a 304 for that ETag keeps
+ * the copy.
  */
 
 import { randomUUID } from "node:crypto";
@@ -66,6 +75,7 @@ import type {
   DigestAlgorithm,
   DigestResolver,
   ExpectedDigest,
+  MutableDocument,
   Release,
   ReleaseTime,
   Route,
@@ -105,11 +115,13 @@ export interface EngineOptions {
 
 type UpstreamOpen =
   | { kind: "ok"; res: Response }
+  /** 304 to a request that carried a validator. `headers` are those of the 304. */
+  | { kind: "unchanged"; headers: Headers }
   | { kind: "gone"; status: number }
   | { kind: "error"; reason: string };
 
 type MutableResult =
-  | { kind: "hit" | "miss"; entry: CachedResponse }
+  | { kind: "hit" | "miss" | "revalidated"; entry: CachedResponse }
   /** The expired copy. `refused`: no fetch was made, for lack of capacity; otherwise the fetch failed. */
   | { kind: "stale"; entry: CachedResponse; refused: boolean }
   | { kind: "gone"; status: number; negative: boolean }
@@ -132,6 +144,22 @@ type ResponseBody = Blob | ReadableStream<Uint8Array> | Uint8Array;
 
 /** Upstream response headers kept for mutable responses. */
 const MUTABLE_HEADERS = ["content-type", "last-modified", "cache-control"];
+/** Of those, the ones a 304 may bring up to date. */
+const REVALIDATED_HEADERS = ["last-modified", "cache-control"];
+/**
+ * Sent with every mutable response: what is served depends on the client's
+ * Accept-Encoding, and for npm documents on its Accept. A cache between a
+ * client and bunten must not hand one form to a client that asked for another.
+ */
+const MUTABLE_VARY = "accept, accept-encoding";
+/**
+ * Bodies being decoded for clients that do not accept gzip, at one time. Each
+ * costs CPU and a decoder for as long as its client reads. The clients bunten
+ * is made for all accept gzip, so this path is for the odd manual request.
+ */
+const MAX_CLIENT_DECODES = 8;
+/** A gzip body goes into the decoder in slices of this size, so that output is produced as it is taken. */
+const GUNZIP_SLICE_BYTES = 16 * 1024;
 const USER_AGENT = `bunten/${pkg.version} (+pull-through cache)`;
 const NEGATIVE_CACHE_BYTES = 4 * 1024 * 1024;
 const RETRY_AFTER_SEC = "1";
@@ -147,6 +175,8 @@ export class Engine {
   private readonly mutableSlots: Semaphore;
   private readonly spoolBudget: ByteBudget;
   private readonly mutableBudget: ByteBudget;
+  /** Streams that are decoding a gzip body for a client right now. */
+  private clientDecodes = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
 
@@ -366,9 +396,11 @@ export class Engine {
     route: Extract<Route, { class: "immutable" }>,
     release: Release | undefined,
   ): Promise<Extract<UpstreamOpen, { kind: "ok" }> | FillResult> {
-    const open = async () => {
+    const open = async (): Promise<Extract<UpstreamOpen, { kind: "ok" | "gone" | "error" }>> => {
       const up = await this.openUpstream(adapter, route.upstream);
       if (up.kind === "gone") this.negativeStore(adapter, route.key, up.status);
+      // No validator is sent for an immutable object, so a 304 is not accepted.
+      if (up.kind === "unchanged") return { kind: "error", reason: "upstream answered 304 to an unconditional request" };
       return up;
     };
     const up = await open();
@@ -526,12 +558,35 @@ export class Engine {
     switch (r.kind) {
       case "hit":
       case "miss":
+      case "revalidated":
       case "stale": {
         this.count(labels, r.kind);
         const e = r.entry;
+        const cache = r.kind.toUpperCase();
+        const headers = { ...e.headers, vary: MUTABLE_VARY };
+        if (e.encoding !== "gzip" || e.decodedSize === undefined) {
+          return this.respond(req, { status: e.status, body: e.body, size: e.body.byteLength, etag: e.etag, headers, cache }, labels);
+        }
+        if (acceptsGzip(req.headers.get("accept-encoding"))) {
+          return this.respond(
+            req,
+            { status: e.status, body: e.body, size: e.body.byteLength, etag: e.etag, headers: { ...headers, "content-encoding": "gzip" }, cache },
+            labels,
+          );
+        }
+        // The decoded form is another representation of the same document: it
+        // gets the weak form of the ETag. It is decoded as it is sent, a slice
+        // at a time, and only when a body is really sent (not for HEAD or 304).
         return this.respond(
           req,
-          { status: e.status, body: e.body, size: e.body.byteLength, etag: e.etag, headers: e.headers, cache: r.kind.toUpperCase() },
+          {
+            status: e.status,
+            body: () => this.decodeForClient(e.body, req.signal),
+            size: e.decodedSize,
+            etag: weakEtag(e.etag),
+            headers,
+            cache,
+          },
           labels,
         );
       }
@@ -561,7 +616,8 @@ export class Engine {
     if (cached && !forceRefresh && this.now() - cached.fetchedAt < this.opts.mutableTtlMs) {
       return { kind: "hit", entry: cached };
     }
-    if (!cached) {
+    // A forced refresh asks upstream whatever is remembered, a "not found" included.
+    if (!cached && !forceRefresh) {
       const neg = this.negativeLookup(key);
       if (neg !== null) return { kind: "gone", status: neg, negative: true };
     }
@@ -594,7 +650,26 @@ export class Engine {
   }
 
   private async fetchMutable(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult> {
-    const up = await this.openUpstream(adapter, upstream);
+    // The copy we hold, fresh or expired. With upstream's ETag it turns the
+    // fetch into a question: a 304 carries no body.
+    const prior = this.lru.get(key);
+    let up = await this.openUpstream(adapter, upstream, { gzip: true, validator: prior?.validator });
+    if (up.kind === "unchanged") {
+      // A 304 confirms the copy only if it is for the ETag that was sent. One
+      // that names no ETag is taken at its word.
+      const confirmed = up.headers.get("etag");
+      if (prior?.validator && (confirmed === null || etagMatches(confirmed, prior.validator))) {
+        const entry: CachedResponse = {
+          ...prior,
+          headers: { ...prior.headers, ...pickHeaders(up.headers, REVALIDATED_HEADERS) },
+          fetchedAt: this.now(),
+        };
+        this.lru.set(key, entry, lruCost(key, entry));
+        return { kind: "revalidated", entry };
+      }
+      // A 304 about something else says nothing about our copy: fetch in full.
+      up = await this.openUpstream(adapter, upstream, { gzip: true });
+    }
     if (up.kind === "gone") {
       // An authoritative "not found" replaces any stale copy.
       this.lru.delete(key);
@@ -607,16 +682,25 @@ export class Engine {
       // LRU, which has its own budget, or lives only as long as its responses.
       const hold = this.mutableBudget.open();
       try {
+        const encoding = bodyEncoding(up.res);
         const body = await readCapped(up.res, this.opts.maxMutableFetchBytes, hold);
+        // A gzip body is decoded once here, and the output thrown away. That
+        // shows it is one whole gzip stream, so that no client is handed a
+        // damaged one, and it gives the decoded size, which has the same cap
+        // as a fetched body: a small gzip body can decode to a very large one.
+        const decodedSize = encoding === "gzip" ? await gunzipSize(body, this.opts.maxMutableFetchBytes) : undefined;
+        const validator = up.res.headers.get("etag");
         const entry: CachedResponse = {
           status: 200,
           body,
+          ...(decodedSize !== undefined ? { encoding: "gzip" as const, decodedSize } : {}),
           headers: pickHeaders(up.res.headers, MUTABLE_HEADERS),
-          etag: up.res.headers.get("etag") ?? contentEtag(body),
+          etag: validator ?? contentEtag(body),
+          ...(validator !== null ? { validator } : {}),
           fetchedAt: this.now(),
         };
         if (body.byteLength <= this.opts.mutableMaxEntryBytes) {
-          this.lru.set(key, entry, body.byteLength + key.length + 256);
+          this.lru.set(key, entry, lruCost(key, entry));
         }
         return { kind: "miss", entry };
       } catch (e) {
@@ -627,13 +711,18 @@ export class Engine {
       } finally {
         hold.release();
       }
+    } else if (up.kind === "unchanged") {
+      // Cannot happen: the second request carried no validator.
+      failure = "upstream answered 304 to an unconditional request";
     } else {
       failure = up.reason;
     }
     // stale-if-error: serve the expired in-memory copy if we still have one.
+    // The copy the request started from counts, even if it has been evicted
+    // in the meantime.
     // Seam: a persistent stale fallback (e.g. mutable responses also written
     // to object storage, overwritable) would be consulted here.
-    const stale = this.lru.get(key);
+    const stale = this.lru.get(key) ?? prior;
     if (stale) return { kind: "stale", entry: stale, refused: false };
     return { kind: "error", reason: failure };
   }
@@ -647,9 +736,88 @@ export class Engine {
         // asked for and not made: the copy that comes back is the one the
         // caller already found wanting.
         if (r.kind === "busy" || (forceRefresh && r.kind === "stale" && r.refused)) throw new OverloadedError();
-        return "entry" in r ? r.entry : null;
+        return "entry" in r ? this.document(key, r.entry) : null;
       },
     };
+  }
+
+  /**
+   * A mutable copy as a resolver reads it. Nothing is decoded until the
+   * resolver asks for the body. A gzip copy is then decoded into a buffer of
+   * its known decoded size, which is taken from the mutable fetch budget until
+   * the resolver releases the document: no room for it is "no capacity". What
+   * the resolver makes of the bytes (a string, parsed objects) is not counted.
+   */
+  private document(key: string, entry: CachedResponse): MutableDocument {
+    const size = entry.decodedSize;
+    let hold: Reservation | null = null;
+    const release = () => {
+      hold?.release();
+      hold = null;
+    };
+    return {
+      copy: entry,
+      read: async () => {
+        if (entry.encoding !== "gzip" || size === undefined) return entry.body;
+        release();
+        const mine = this.mutableBudget.open();
+        if (!mine.grow(size)) throw new OverloadedError();
+        hold = mine;
+        try {
+          return await gunzipInto(entry.body, size);
+        } catch (e) {
+          // The body decoded when it was fetched, so this is not expected.
+          release();
+          console.error(`[bunten] cannot decode ${key}: ${errMsg(e)}`);
+          return null;
+        }
+      },
+      release,
+    };
+  }
+
+  /**
+   * A stream that decodes a gzip body for one client. Throws QueueFullError
+   * when MAX_CLIENT_DECODES are running. The slot is given back when the
+   * stream ends, fails, is cancelled, or its client goes away.
+   */
+  private decodeForClient(gz: Uint8Array, client: AbortSignal): ReadableStream<Uint8Array> {
+    if (this.clientDecodes >= MAX_CLIENT_DECODES) throw new QueueFullError();
+    this.clientDecodes++;
+    const reader = gunzipStream(gz).getReader();
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      this.clientDecodes--;
+      client.removeEventListener("abort", gone);
+    };
+    const gone = () => {
+      end();
+      reader.cancel().catch(() => {});
+    };
+    client.addEventListener("abort", gone, { once: true });
+    if (client.aborted) gone();
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            end();
+            controller.close();
+          } else {
+            controller.enqueue(value);
+          }
+        } catch (e) {
+          end();
+          controller.error(e);
+        }
+      },
+      cancel(reason) {
+        end();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
   }
 
   // -------------------------------------------------------------- passthrough
@@ -672,21 +840,30 @@ export class Engine {
 
   // ----------------------------------------------------------------- upstream
 
-  private upstreamHeaders(up: UpstreamRequest): Record<string, string> {
-    return { "user-agent": USER_AGENT, ...up.headers, "accept-encoding": "identity" };
+  private upstreamHeaders(up: UpstreamRequest, how: UpstreamHow = {}): Record<string, string> {
+    return {
+      "user-agent": USER_AGENT,
+      ...up.headers,
+      "accept-encoding": how.gzip ? "gzip" : "identity",
+      ...(how.validator ? { "if-none-match": how.validator } : {}),
+    };
   }
 
-  /** GET from upstream; returns the unread 200 response, or gone/error. */
-  private async openUpstream(adapter: Adapter, up: UpstreamRequest): Promise<UpstreamOpen> {
+  /** GET from upstream; returns the unread 200 response, or unchanged/gone/error. */
+  private async openUpstream(adapter: Adapter, up: UpstreamRequest, how: UpstreamHow = {}): Promise<UpstreamOpen> {
     const fail = (reason: string): UpstreamOpen => {
       this.opts.metrics.upstreamErrors.inc({ ecosystem: adapter.name });
       return { kind: "error", reason };
     };
     let res: Response;
     try {
-      res = await this.fetchUpstream(adapter, up);
+      res = await this.fetchUpstream(adapter, up, how);
     } catch (e) {
       return fail(`upstream fetch failed: ${errMsg(e)}`);
+    }
+    if (res.status === 304 && how.validator) {
+      await res.body?.cancel().catch(() => {});
+      return { kind: "unchanged", headers: res.headers };
     }
     if (res.status === 404 || res.status === 410) {
       await res.body?.cancel().catch(() => {});
@@ -696,6 +873,10 @@ export class Engine {
       await res.body?.cancel().catch(() => {});
       return fail(`upstream status ${res.status}`);
     }
+    if (how.gzip && bodyEncoding(res) === null) {
+      await res.body?.cancel().catch(() => {});
+      return fail("upstream sent a content-encoding that was not asked for");
+    }
     return { kind: "ok", res };
   }
 
@@ -704,10 +885,12 @@ export class Engine {
    * here, one hop at a time, so that each target can be checked before it is
    * contacted. The same headers go to every hop; they carry no credentials.
    */
-  private async fetchUpstream(adapter: Adapter, up: UpstreamRequest): Promise<Response> {
+  private async fetchUpstream(adapter: Adapter, up: UpstreamRequest, how: UpstreamHow = {}): Promise<Response> {
     const init = {
       method: "GET",
-      headers: this.upstreamHeaders(up),
+      headers: this.upstreamHeaders(up, how),
+      // A gzip body is kept as it arrives, so Bun must not decode it.
+      ...(how.gzip ? { decompress: false } : {}),
       // One deadline for the whole chain.
       signal: AbortSignal.timeout(this.opts.upstreamTimeoutMs),
     };
@@ -763,7 +946,8 @@ export class Engine {
     req: Request,
     o: {
       status: number;
-      body: ResponseBody;
+      /** A function makes the body only when one is sent. It may throw QueueFullError. */
+      body: ResponseBody | (() => ReadableStream<Uint8Array>);
       size: number;
       etag: string;
       headers: Record<string, string>;
@@ -775,17 +959,29 @@ export class Engine {
     h.set("etag", o.etag);
     h.set("x-bunten-cache", o.cache);
     if (etagMatches(req.headers.get("if-none-match"), o.etag)) {
-      cancelBody(o.body);
+      if (typeof o.body !== "function") cancelBody(o.body);
       h.delete("content-type");
       return new Response(null, { status: 304, headers: h });
     }
     h.set("content-length", String(o.size));
     if (req.method === "HEAD") {
-      cancelBody(o.body);
+      if (typeof o.body !== "function") cancelBody(o.body);
       return new Response(null, { status: o.status, headers: h });
     }
+    let body: ResponseBody;
+    if (typeof o.body === "function") {
+      try {
+        body = o.body();
+      } catch (e) {
+        if (!(e instanceof QueueFullError)) throw e;
+        this.opts.metrics.overloadRejections.inc(labels);
+        return busyResponse();
+      }
+    } else {
+      body = o.body;
+    }
     this.opts.metrics.bytesServed.inc(labels, o.size);
-    return new Response(o.body, { status: o.status, headers: h });
+    return new Response(body, { status: o.status, headers: h });
   }
 }
 
@@ -859,14 +1055,130 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** How a request to upstream is made. Without `gzip` the body is asked for as identity. */
+interface UpstreamHow {
+  /** Ask for gzip and take the body undecoded. */
+  gzip?: boolean;
+  /** An ETag to send as If-None-Match; upstream may then answer 304. */
+  validator?: string;
+}
+
 /**
- * The decoded body length announced by upstream, or null if unknown.
- * Bun's fetch decodes Content-Encoding transparently but keeps the original
- * (encoded) Content-Length header, so it is only trusted for identity bodies.
+ * The encoding of a body that was fetched undecoded: "gzip", "identity" when
+ * there is none, or null for anything else (which was not asked for).
  */
-function declaredLength(res: Response): number | null {
+function bodyEncoding(res: Response): "gzip" | "identity" | null {
+  const enc = (res.headers.get("content-encoding") ?? "").trim().toLowerCase();
+  if (enc === "" || enc === "identity") return "identity";
+  return enc === "gzip" || enc === "x-gzip" ? "gzip" : null;
+}
+
+/** Whether a client's Accept-Encoding allows a gzip body. No header means identity only. */
+export function acceptsGzip(acceptEncoding: string | null): boolean {
+  if (!acceptEncoding) return false;
+  let star: boolean | null = null;
+  for (const part of acceptEncoding.split(",")) {
+    const [name, ...params] = part.split(";").map((s) => s.trim().toLowerCase());
+    const q = params.find((p) => p.startsWith("q="));
+    const ok = q === undefined || Number(q.slice(2)) > 0;
+    if (name === "gzip" || name === "x-gzip") return ok;
+    if (name === "*") star = ok;
+  }
+  return star === true;
+}
+
+/** The weak form of an entity tag: `"x"` becomes `W/"x"`, a weak one stays. */
+function weakEtag(etag: string): string {
+  return etag.startsWith("W/") ? etag : `W/${etag}`;
+}
+
+/**
+ * The bytes as a stream of slices, without copying them. A slice is handed
+ * out when the consumer asks for one, so a decoder behind it produces output
+ * only as fast as that output is taken.
+ */
+function slicesOf(bytes: Uint8Array, size: number): ReadableStream<Uint8Array> {
+  let off = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (off >= bytes.byteLength) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(bytes.subarray(off, off + size));
+        off += size;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+/** Decode a gzip body as a stream. A body that is not one whole gzip stream makes the stream fail. */
+function gunzipStream(gz: Uint8Array): ReadableStream<Uint8Array> {
+  // The cast: DecompressionStream is typed to take any BufferSource and to give
+  // back a stream of unspecified chunks; it takes and gives Uint8Array here.
+  const gunzip = new DecompressionStream("gzip") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>;
+  return slicesOf(gz, GUNZIP_SLICE_BYTES).pipeThrough(gunzip);
+}
+
+/**
+ * The decoded size of a gzip body, found by decoding it and keeping nothing.
+ * Throws if the body is not one whole gzip stream (damaged, cut off, or
+ * followed by more data) or decodes to more than `max` bytes.
+ */
+async function gunzipSize(gz: Uint8Array, max: number): Promise<number> {
+  const reader = gunzipStream(gz).getReader();
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return total;
+      total += value.byteLength;
+      if (total > max) throw new Error(`upstream body decodes to more than ${max} bytes`);
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    if (e instanceof Error && e.message.startsWith("upstream body decodes")) throw e;
+    throw new Error(`upstream gzip body cannot be decoded: ${errMsg(e)}`);
+  }
+}
+
+/** Decode a gzip body whose decoded size is known into one buffer of that size. */
+async function gunzipInto(gz: Uint8Array, size: number): Promise<Uint8Array> {
+  const out = new Uint8Array(size);
+  const reader = gunzipStream(gz).getReader();
+  let off = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (off + value.byteLength > size) throw new Error("the body decodes to more than its measured size");
+      out.set(value, off);
+      off += value.byteLength;
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    throw e;
+  }
+  if (off !== size) throw new Error("the body decodes to less than its measured size");
+  return out;
+}
+
+/** What a mutable copy costs in the LRU: its body as stored, plus a little for the rest. */
+function lruCost(key: string, entry: CachedResponse): number {
+  return entry.body.byteLength + key.length + 256;
+}
+
+/**
+ * The body length announced by upstream, or null if unknown. For a body that
+ * Bun decodes, Content-Length is the encoded length and says nothing about
+ * what arrives, so it is trusted only for an identity body. A body fetched
+ * undecoded (`raw`) arrives with exactly that many bytes.
+ */
+function declaredLength(res: Response, raw = false): number | null {
   const enc = res.headers.get("content-encoding");
-  if (enc && enc.trim().toLowerCase() !== "identity") return null;
+  if (!raw && enc && enc.trim().toLowerCase() !== "identity") return null;
   const v = res.headers.get("content-length");
   return v !== null && /^\d+$/.test(v) ? Number(v) : null;
 }
@@ -877,10 +1189,10 @@ function declaredLength(res: Response): number | null {
  * The bytes are reserved through `hold` before they are allocated or kept; a
  * body that does not fit in the budget throws BudgetExceededError. A body
  * without a trustworthy length is reserved twice, because its chunks and the
- * joined copy exist together at the end.
+ * joined copy exist together at the end. The response was fetched undecoded.
  */
 async function readCapped(res: Response, max: number, hold: Reservation): Promise<Uint8Array> {
-  const declared = declaredLength(res);
+  const declared = declaredLength(res, true);
   if (declared !== null && declared > max) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`upstream body too large (${declared} > ${max} bytes)`);

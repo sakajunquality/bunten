@@ -730,6 +730,44 @@ describe("deny list", () => {
     expect(decisions(t, "npm", "deny", "enforce")).toBe(4);
   });
 
+  test("the policy reads metadata that arrives as gzip", async () => {
+    const inner = npmRegistry("foo", () => ({
+      "1.2.3": { file: "release.tgz" },
+      "1.1.0": { time: ago(2 * DAY) },
+      "1.0.0": { time: ago(30 * DAY) },
+    }));
+    // Like the real registry: the documents come compressed, with an ETag.
+    const up = upstream(async (req, path) => {
+      const r = await fetch(inner.url + path, { headers: { accept: req.headers.get("accept") ?? "*/*" } });
+      if (path !== "/foo") return r;
+      expect(req.headers.get("accept-encoding")).toBe("gzip");
+      const etag = `W/"${req.headers.get("accept") === ABBREVIATED ? "short" : "full"}"`;
+      if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
+      return new Response(Bun.gzipSync(await r.text()), { headers: { "content-type": "application/json", "content-encoding": "gzip", etag } });
+    });
+    const t = app(up.url, { env: { BUNTEN_DENY: "npm:foo@1.2.3", BUNTEN_MIN_RELEASE_AGE: "7d" } });
+
+    // The deny rule: the version comes from the abbreviated document.
+    const denied = await t.get("/npm/foo/-/release.tgz");
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toBe("npm:foo@1.2.3 is denied by rule npm:foo@1.2.3\n");
+    // The minimum age: no Last-Modified, so the time comes from the full document.
+    const young = await t.get("/npm/foo/-/foo-1.1.0.tgz");
+    expect(young.status).toBe(403);
+    expect(await young.text()).toContain("npm:foo@1.1.0");
+    expect((await t.get("/npm/foo/-/foo-1.0.0.tgz")).status).toBe(200);
+    expect(metadataRequests(up, "/foo").sort()).toEqual(["application/json", ABBREVIATED]);
+
+    // Hits on a package with version rules: looked up in the cached copy, and
+    // after the TTL in the copy a 304 confirmed. No document is fetched again.
+    for (let i = 0; i < 3; i++) expect((await t.get("/npm/foo/-/foo-1.0.0.tgz")).headers.get("x-bunten-cache")).toBe("HIT");
+    t.clock.now += 6 * 60_000;
+    for (let i = 0; i < 3; i++) expect((await t.get("/npm/foo/-/foo-1.0.0.tgz")).headers.get("x-bunten-cache")).toBe("HIT");
+    expect((await t.get("/npm/foo/-/release.tgz")).status).toBe(403);
+    const again = up.requests.filter((r) => r.path === "/foo").slice(2);
+    expect(again.map((r) => r.headers.get("if-none-match"))).toEqual(['W/"short"']);
+  });
+
   test("the metadata lookup costs one fetch per TTL for a package with version rules, and nothing for any other", async () => {
     const DENY = { BUNTEN_DENY: "npm:foo@9.9.9" };
     const foo = npmRegistry("foo", () => ({ "1.1.0": {} }));

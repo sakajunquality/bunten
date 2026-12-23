@@ -15,10 +15,10 @@
 import { safeSegments } from "../core/path.ts";
 import type {
   Adapter,
-  CachedResponse,
   DigestAlgorithm,
   DigestResolver,
   ExpectedDigest,
+  MutableDocument,
   ReleaseTime,
   ReleaseTimeResolver,
   Route,
@@ -199,13 +199,12 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
         { forceRefresh },
       );
       if (!meta) continue;
-      const known = lookups.get(meta)?.get(want);
+      // Found in this copy of the document before: it is not read again.
+      const known = lookups.get(meta.copy)?.get(want);
       if (known) return known;
-      let doc: PackageDoc;
-      try {
-        doc = JSON.parse(new TextDecoder().decode(meta.body)) as PackageDoc;
-      } catch {
-        last = { ok: false, reason: "package metadata is not valid JSON" };
+      const doc = await readDocument(meta);
+      if (typeof doc === "string") {
+        last = { ok: false, reason: doc };
         continue;
       }
       const found = findVersion(doc, want);
@@ -215,8 +214,8 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
       }
       const digest = expectedDigestOf(found.dist);
       const result: ExpectedDigest = digest.ok ? { ...digest, release: { version: found.version } } : digest;
-      let made = lookups.get(meta);
-      if (!made) lookups.set(meta, (made = new Map()));
+      let made = lookups.get(meta.copy);
+      if (!made) lookups.set(meta.copy, (made = new Map()));
       made.set(want, result);
       return result;
     }
@@ -232,7 +231,25 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
  * remembered, so a document holds no more entries than it has versions, and
  * they go when the document leaves the cache.
  */
-const lookups = new WeakMap<CachedResponse, Map<string, ExpectedDigest>>();
+const lookups = new WeakMap<object, Map<string, ExpectedDigest>>();
+
+/**
+ * Read and parse a package document; a string says why it cannot be read. The
+ * decoded bytes are given back as soon as they are parsed.
+ */
+async function readDocument(meta: MutableDocument): Promise<PackageDoc | string> {
+  try {
+    const body = await meta.read();
+    if (body === null) return "package metadata cannot be decoded";
+    try {
+      return JSON.parse(new TextDecoder().decode(body)) as PackageDoc;
+    } catch {
+      return "package metadata is not valid JSON";
+    }
+  } finally {
+    meta.release();
+  }
+}
 
 /**
  * Resolver for the publish time of a version: `time[<version>]` of the full
@@ -251,11 +268,9 @@ function publishTime(pkg: string): ReleaseTimeResolver {
         { forceRefresh },
       );
       if (!meta) continue;
-      let doc: PackageDoc;
-      try {
-        doc = JSON.parse(new TextDecoder().decode(meta.body)) as PackageDoc;
-      } catch {
-        last = { ok: false, reason: "package metadata is not valid JSON" };
+      const doc = await readDocument(meta);
+      if (typeof doc === "string") {
+        last = { ok: false, reason: doc };
         continue;
       }
       const publishedAt = ownValue(ownValue(doc, "time"), version);
