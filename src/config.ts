@@ -185,18 +185,22 @@ function listenPort(env: Env, warnings: string[]): number {
 /**
  * Whether `v` is what Kubernetes puts into BUNTEN_PORT in every pod of a
  * namespace that has a Service named "bunten": `<protocol>://<host>:<port>`,
- * with the host and port it also puts into BUNTEN_SERVICE_HOST and
- * BUNTEN_SERVICE_PORT. Only that exact value is recognized: any other URL in
- * BUNTEN_PORT is somebody's mistake and must stop startup, not be skipped.
+ * built from the cluster IP and the port it also puts into
+ * BUNTEN_SERVICE_HOST and BUNTEN_SERVICE_PORT. Only that exact text is
+ * recognized: any other URL in BUNTEN_PORT is somebody's mistake and must stop
+ * startup, not be skipped.
  */
 function isServiceLink(v: string, env: Env): boolean {
   const host = env.BUNTEN_SERVICE_HOST;
   const port = env.BUNTEN_SERVICE_PORT;
-  if (!host || !port || !/^\d+$/.test(port)) return false;
-  const m = /^(tcp|udp|sctp):\/\/(.+):(\d+)$/.exec(v);
-  if (!m) return false;
-  // An IPv6 address is written in brackets in the URL and bare in the host variable.
-  return m[3] === port && (m[2] === host || m[2] === `[${host}]`);
+  if (!host || !port) return false;
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return false;
+  // The host is an IP address. An IPv6 address, and only that, is in brackets in the URL.
+  const v4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+  const v6 = !v4 && host.includes(":") && /^[0-9a-f:.]+$/i.test(host);
+  if (!v4 && !v6) return false;
+  const address = v6 ? `[${host}]:${port}` : `${host}:${port}`;
+  return ["tcp", "udp", "sctp"].some((protocol) => v === `${protocol}://${address}`);
 }
 
 export function loadConfig(env: Env = process.env): Config {
