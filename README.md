@@ -533,12 +533,13 @@ the object.
 - Alert on `bunten_deny_reload_failures_total`, or on
   `bunten_deny_last_load_timestamp_seconds` falling behind.
 
-**A version rule for npm follows the registry metadata, not the file name.**
-A tarball is normally named `<name>-<version>.tgz`, but nothing forces a
-registry to name it so. When the deny list has a rule for any version of a
-package, bunten looks up every tarball request for that package in the
-package metadata first, stored or not, and checks the rule on the version
-that the metadata gives the file. So `npm:foo@1.2.3` also stops
+**A version rule for npm also follows the registry metadata.** A tarball is
+normally named `<name>-<version>.tgz`, and a rule for the version in the file
+name is applied first, before anything is read. But nothing forces a registry
+to name a file so. When the deny list has a rule for any version of a
+package, bunten also looks up every tarball request for that package in the
+package metadata, stored or not, and checks the rule on the version that the
+metadata gives the file. So `npm:foo@1.2.3` also stops
 `/npm/foo/-/release.tgz` if that file belongs to 1.2.3, for `GET`, `HEAD` and
 conditional requests alike.
 
@@ -553,11 +554,12 @@ conditional requests alike.
   version rules, bunten no longer serves from storage while the registry
   metadata is out of reach. A package rule (`npm:foo`) needs no metadata.
 
-**A rule that arrives during a fill.** The deny list is looked at when a
-request arrives and again after the fill it waited for, for every request
-that waited. If a rule has arrived in between, the request gets `403`. The
-fill itself is finished, and the object stays in storage; it is refused at
-request time from then on.
+**A rule that arrives while a request is being served.** The deny list is
+looked at when a request arrives and again when its object has come back
+from storage, on a hit and after the fill the request waited for. If a rule
+has arrived in between, the request gets `403`. A fill is finished all the
+same, and the object stays in storage; it is refused at request time from
+then on.
 
 **Audit mode.** With `BUNTEN_DENY_MODE=audit` nothing is refused. Each request
 that a rule covers is logged and counted once with `mode="audit"`. A request
@@ -596,7 +598,10 @@ npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
 - **The full package metadata is the fallback.** If the response has no
   `Last-Modified`, or one that is not an HTTP date, bunten drops the
   response, reads `time[<version>]` from the full metadata, and asks for the
-  tarball again if the version is old enough. The full document is large
+  tarball again if the version is old enough. If that second response does
+  have a usable `Last-Modified`, it has to pass the check too: the file that
+  is stored is never one whose own header says it is too young. The full
+  document is large
   (16MB for `typescript`), which is why it is only the fallback. It goes
   through the same cache and limits as other metadata: a document over
   `BUNTEN_MUTABLE_MAX_FETCH_BYTES` fails the fill with 502.
@@ -1052,8 +1057,6 @@ it in `src/server.ts`.
 - **No local file as a deny source.** The deny object is read through the
   storage backend only. With `fs` storage that is a file under
   `BUNTEN_FS_ROOT`.
-- **A version rule does not find a cached npm tarball with an unusual file
-  name.** See [Limits](#limits).
 - **No progressive serving on a cold miss.** The client receives nothing until
   the full download is hashed and stored. This is deliberate.
 - **Fills always read back from storage.** With S3, that is one extra round

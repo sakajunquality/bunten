@@ -536,6 +536,8 @@ export interface FillPolicy {
    * refused, or null.
    */
   checkAge(ecosystem: string, subject: Subject, release: Release, publishedAt: number | null): string | null;
+  /** Whether a version published at `publishedAt` passes the minimum release age. Decides, counts and logs nothing. */
+  oldEnough(publishedAt: number | null): boolean;
   /**
    * No publish time could be looked up at all, for `reason` (the metadata
    * could not be fetched). Returns whether the fill has to stop.
@@ -664,6 +666,10 @@ export class Policy implements FillPolicy {
     const line = `${problem}; the minimum release age is ${formatDuration(this.cfg.minReleaseAgeMs)}`;
     this.decided(ecosystem, "min_release_age", this.cfg.minReleaseAgeMode, line);
     return this.cfg.minReleaseAgeMode === "enforce" ? line : null;
+  }
+
+  oldEnough(publishedAt: number | null): boolean {
+    return this.ageProblem("", publishedAt) === null;
   }
 
   ageUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean {

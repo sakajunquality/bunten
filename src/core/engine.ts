@@ -245,6 +245,12 @@ export class Engine {
 
     const stored = await this.opts.storage.get(route.key);
     if (stored) {
+      // A rule may have arrived while storage was read.
+      const late = subject ? policy.recheck(adapter.name, subject, resolved?.release, req) : null;
+      if (late !== null) {
+        cancelBody(stored.body);
+        return policyResponse(403, late);
+      }
       this.count(labels, "hit");
       return this.serveStored(req, route.key, stored, etag, headers, labels, "HIT");
     }
@@ -261,14 +267,18 @@ export class Engine {
     const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, abandoned, resolved), req.signal);
     switch (r.kind) {
       case "stored": {
-        // A rule may have arrived while the fill was queued or running. Each
-        // request that waited is looked at again before it gets the object.
-        // The object stays stored; it is refused at request time from now on.
-        const refusal = subject ? policy.recheck(adapter.name, subject, r.release, req) : null;
-        if (refusal !== null) return policyResponse(403, refusal);
         // Always serve what storage holds: if another pod won the put race,
         // that is the winner's object, not our download.
         const obj = await this.opts.storage.get(route.key);
+        // A rule may have arrived while the fill was queued or running, or
+        // while the object was read back. Each request that waited is looked
+        // at again, last thing before it gets the object. The object stays
+        // stored; it is refused at request time from now on.
+        const refusal = subject ? policy.recheck(adapter.name, subject, r.release, req) : null;
+        if (refusal !== null) {
+          if (obj) cancelBody(obj.body);
+          return policyResponse(403, refusal);
+        }
         if (!obj) return textResponse(502, "bad gateway: object missing from storage after store", "MISS");
         return this.serveStored(req, route.key, obj, etag, headers, labels, "MISS");
       }
@@ -440,7 +450,19 @@ export class Engine {
     }
     const refusal = policy.checkAge(adapter.name, subject, release, published);
     if (refusal !== null) return { kind: "refused", reason: refusal };
-    return open();
+    const again = await open();
+    // The response that is kept may say when the object was stored after all
+    // (another server answered, or the file was replaced in between). The
+    // header is the first source, so it decides here too. It is asked only
+    // when the metadata's time passed: otherwise that decision is made, and
+    // in audit mode counted, already.
+    if (again.kind !== "ok" || !policy.oldEnough(published)) return again;
+    const storedNow = parseHttpDate(again.res.headers.get("last-modified"));
+    if (storedNow === null) return again;
+    const late = policy.checkAge(adapter.name, subject, release, storedNow);
+    if (late === null) return again;
+    await again.res.body?.cancel().catch(() => {});
+    return { kind: "refused", reason: late };
   }
 
   /**

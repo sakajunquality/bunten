@@ -64,6 +64,7 @@ const DENY_KEY = "policy/deny.txt";
 const ABBREVIATED = "application/vnd.npm.install-v1+json";
 const T0 = 1_700_000_000_000;
 const DAY = 86_400_000;
+const HOUR = 3_600_000;
 /** The ISO time `ms` before the test clock's start. */
 const ago = (ms: number) => new Date(T0 - ms).toISOString();
 /** The HTTP date `ms` before the test clock's start, as a Last-Modified header has it. */
@@ -900,6 +901,57 @@ describe("deny list", () => {
     expect(decisions(t, eco, "deny", "enforce")).toBe(3);
   });
 
+  test("a rule that arrives while storage is being read stops the request: a stored object, and the read-back after a fill", async () => {
+    const key = "npm/tarballs/foo/foo-1.1.0.tgz";
+    /** Holds the n-th read of the tarball's key open until released. */
+    class SlowStorage extends PolicyStorage {
+      hold = 0;
+      seen = 0;
+      reached = Promise.withResolvers<void>();
+      gate = Promise.withResolvers<void>();
+      override async get(k: string): Promise<StoredObject | null> {
+        const obj = await super.get(k);
+        if (k === key && ++this.seen === this.hold) {
+          this.reached.resolve();
+          await this.gate.promise;
+        }
+        return obj;
+      }
+    }
+    const up = npmRegistry("foo", () => ({ "1.1.0": {} }));
+    for (const [hold, rule, message] of [
+      // The second read of the key is the read-back after the fill.
+      [2, "npm:foo", "npm:foo@1.1.0 is denied by rule npm:foo"],
+      [2, "npm:foo@1.1.0", "npm:foo@1.1.0 is denied by rule npm:foo@1.1.0"],
+      // The third is a hit on the stored object.
+      [3, "npm:foo", "npm:foo@1.1.0 is denied by rule npm:foo"],
+      [3, "npm:foo@1.1.0", "npm:foo@1.1.0 is denied by rule npm:foo@1.1.0"],
+    ] as const) {
+      const storage = new SlowStorage();
+      storage.deny = "";
+      storage.hold = hold;
+      const t = app(up.url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY } });
+      await t.app.policy.start();
+      if (hold === 3) expect((await t.get("/npm/foo/-/foo-1.1.0.tgz")).status).toBe(200);
+
+      const pending = t.get("/npm/foo/-/foo-1.1.0.tgz");
+      await storage.reached.promise;
+      // The request passed the deny list and is waiting for storage.
+      storage.deny = `${rule}\n`;
+      expect(await t.app.policy.deny.reload()).toBe(true);
+      storage.gate.resolve();
+
+      const r = await pending;
+      expect(r.status).toBe(403);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("etag")).toBeNull();
+      expect(await r.text()).toBe(`${message}\n`);
+      expect(decisions(t, "npm", "deny", "enforce")).toBe(1);
+      // The object stays stored.
+      expect(storage.has(key)).toBe(true);
+    }
+  });
+
   test("audit mode: a rule that arrives while a fill is running is counted once for each request, and nothing is refused", async () => {
     const gate = Promise.withResolvers<void>();
     const reached = Promise.withResolvers<void>();
@@ -1642,6 +1694,53 @@ describe("minimum release age", () => {
     expect(r.status).toBe(200);
     expect(new Uint8Array(await r.arrayBuffer())).toEqual(tgz);
     expect(events).toEqual(["tarball 1 opened", "tarball 1 given up", "full metadata asked for", "tarball 2 opened"]);
+  });
+
+  test("the response that is kept decides too: a Last-Modified that only the second tarball response has", async () => {
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { time: ago(30 * DAY) } }));
+    // The first tarball response has no Last-Modified; later ones have this one.
+    const registry = (modified: string) => {
+      let n = 0;
+      return upstream(async (req, p) => {
+        const r = await fetch(new Request(reg.url + p, { headers: req.headers }));
+        if (p !== TARBALL || ++n === 1) return r;
+        return new Response(r.body, { headers: { "last-modified": modified } });
+      });
+    };
+
+    // The metadata says 30 days, the file that would be stored says 2 hours: not filled.
+    const young = registry(httpAgo(2 * HOUR));
+    const t = app(young.url, { env: AGE });
+    const r = await t.get(`/npm${TARBALL}`);
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain("npm:foo@1.2.3 was published 2 hours ago");
+    expect(young.count(TARBALL)).toBe(2);
+    expect(t.storage.writes).toBe(0);
+    expect(t.spoolFiles()).toEqual([]);
+    expect(decisions(t, "npm", "min_release_age", "enforce")).toBe(1);
+
+    // Audit mode: counted once, and filled.
+    const audited = app(registry(httpAgo(2 * HOUR)).url, { env: { ...AGE, BUNTEN_MIN_RELEASE_AGE_MODE: "audit" } });
+    expect((await audited.get(`/npm${TARBALL}`)).status).toBe(200);
+    expect(decisions(audited, "npm", "min_release_age", "audit")).toBe(1);
+
+    // Both sources old enough: filled, nothing decided.
+    const old = app(registry(httpAgo(20 * DAY)).url, { env: AGE });
+    expect((await old.get(`/npm${TARBALL}`)).status).toBe(200);
+    expect(decisions(old, "npm", "min_release_age", "enforce")).toBe(0);
+  });
+
+  test("audit mode counts a version once when the metadata and the second response both say it is young", async () => {
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { time: ago(3 * HOUR) } }));
+    let n = 0;
+    const up = upstream(async (req, p) => {
+      const r = await fetch(new Request(reg.url + p, { headers: req.headers }));
+      if (p !== TARBALL || ++n === 1) return r;
+      return new Response(r.body, { headers: { "last-modified": httpAgo(2 * HOUR) } });
+    });
+    const t = app(up.url, { env: { ...AGE, BUNTEN_MIN_RELEASE_AGE_MODE: "audit" } });
+    expect((await t.get(`/npm${TARBALL}`)).status).toBe(200);
+    expect(decisions(t, "npm", "min_release_age", "audit")).toBe(1);
   });
 
   test("old enough by Last-Modified: filled from one tarball request, and the stored object is not checked again", async () => {
