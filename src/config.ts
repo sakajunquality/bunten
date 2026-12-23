@@ -15,6 +15,8 @@ export interface AdapterConfig {
 }
 
 export interface Config {
+  /** Things the operator should know about that do not stop startup. */
+  warnings: string[];
   host: string;
   port: number;
   storage: {
@@ -154,12 +156,36 @@ function redirectHosts(s: string): string[] {
 
 const ADAPTER_NAMES = ["npm", "go", "github"];
 
+const DEFAULT_PORT = 8080;
+
+/**
+ * The listen port. Kubernetes gives every pod a `<SERVICE>_PORT=tcp://<ip>:<port>`
+ * variable for each Service in its namespace, so a Service named "bunten" sets
+ * BUNTEN_PORT to a URL. That is not a setting: a port set in the pod spec
+ * replaces it. It is ignored with a warning instead of stopping every pod.
+ */
+function listenPort(v: string | undefined, warnings: string[]): number {
+  if (v === undefined || v === "") return DEFAULT_PORT;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) {
+    warnings.push(
+      `BUNTEN_PORT is a URL, not a port; it looks like the variable Kubernetes sets for a Service named "bunten". ` +
+        `Ignored, listening on ${DEFAULT_PORT}. Set enableServiceLinks: false in the pod spec to stop this warning.`,
+    );
+    return DEFAULT_PORT;
+  }
+  if (!/^\d{1,5}$/.test(v) || Number(v) > 65535) {
+    throw new Error(`BUNTEN_PORT must be a port number (0-65535), got ${JSON.stringify(v)}`);
+  }
+  return Number(v);
+}
+
 export function loadConfig(env: Env = process.env): Config {
   const get = (k: string, d: string) => {
     const v = env[k];
     return v === undefined || v === "" ? d : v;
   };
   const opt = (k: string) => (env[k] ? env[k] : undefined);
+  const warnings: string[] = [];
   const adapters = new Set(list(get("BUNTEN_ADAPTERS", "npm,go")));
   for (const name of adapters) {
     if (!ADAPTER_NAMES.includes(name)) {
@@ -194,8 +220,9 @@ export function loadConfig(env: Env = process.env): Config {
   const mutableMaxFetchBytes = parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB"));
 
   return {
+    warnings,
     host: get("BUNTEN_HOST", "0.0.0.0"),
-    port: Number(get("BUNTEN_PORT", "8080")),
+    port: listenPort(env.BUNTEN_PORT, warnings),
     storage: {
       kind: storageKind,
       fsRoot: get("BUNTEN_FS_ROOT", "./data"),

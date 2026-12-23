@@ -336,7 +336,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
 | `BUNTEN_HOST` | `0.0.0.0` | Listen address |
-| `BUNTEN_PORT` | `8080` | Listen port |
+| `BUNTEN_PORT` | `8080` | Listen port. A URL here is ignored with a warning: Kubernetes sets `BUNTEN_PORT=tcp://<ip>:<port>` in every pod of a namespace that has a Service named `bunten` (set `enableServiceLinks: false` in the pod spec to avoid it) |
 | `BUNTEN_ADAPTERS` | `npm,go` | Enabled adapters: `npm`, `go`, `github`. An unknown name stops startup |
 | `BUNTEN_NPM_UPSTREAM` | `https://registry.npmjs.org` | npm upstream base URL |
 | `BUNTEN_GO_UPSTREAM` | `https://proxy.golang.org` | Go upstream base URL |
