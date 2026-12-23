@@ -947,8 +947,9 @@ describe("deny list", () => {
       expect(r.headers.get("etag")).toBeNull();
       expect(await r.text()).toBe(`${message}\n`);
       expect(decisions(t, "npm", "deny", "enforce")).toBe(1);
-      // The object stays stored.
+      // The object stays stored. A hit that is refused is still a hit of the lookup.
       expect(storage.has(key)).toBe(true);
+      expect(t.app.metrics.cache.get({ ecosystem: "npm", class: "immutable", result: "hit" })).toBe(hold === 3 ? 1 : 0);
     }
   });
 

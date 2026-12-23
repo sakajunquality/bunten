@@ -245,13 +245,14 @@ export class Engine {
 
     const stored = await this.opts.storage.get(route.key);
     if (stored) {
+      // The lookup found the object, whatever the policy says next.
+      this.count(labels, "hit");
       // A rule may have arrived while storage was read.
       const late = subject ? policy.recheck(adapter.name, subject, resolved?.release, req) : null;
       if (late !== null) {
         cancelBody(stored.body);
         return policyResponse(403, late);
       }
-      this.count(labels, "hit");
       return this.serveStored(req, route.key, stored, etag, headers, labels, "HIT");
     }
 
@@ -448,6 +449,9 @@ export class Engine {
       }
       published = parseReleaseTime(t.publishedAt);
     }
+    // Asked now, at the moment of the decision below: by the time the second
+    // response is here, a time at the very limit may have crossed it.
+    const passed = policy.oldEnough(published);
     const refusal = policy.checkAge(adapter.name, subject, release, published);
     if (refusal !== null) return { kind: "refused", reason: refusal };
     const again = await open();
@@ -456,7 +460,7 @@ export class Engine {
     // header is the first source, so it decides here too. It is asked only
     // when the metadata's time passed: otherwise that decision is made, and
     // in audit mode counted, already.
-    if (again.kind !== "ok" || !policy.oldEnough(published)) return again;
+    if (again.kind !== "ok" || !passed) return again;
     const storedNow = parseHttpDate(again.res.headers.get("last-modified"));
     if (storedNow === null) return again;
     const late = policy.checkAge(adapter.name, subject, release, storedNow);
