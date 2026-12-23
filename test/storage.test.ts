@@ -151,6 +151,40 @@ describe("s3 storage (against a fake S3 endpoint)", () => {
   });
 });
 
+describe("s3 storage: a miss is decided by one request", () => {
+  function fakeS3(head: (n: number) => Response) {
+    let heads = 0;
+    const s3 = fakeUpstream(async (req) => (req.method === "HEAD" ? head(++heads) : new Response("unexpected", { status: 500 })));
+    const st = new S3Storage({ bucket: "bucket", endpoint: s3.url, region: "us-east-1", accessKeyId: "test", secretAccessKey: "test" });
+    return { s3, st };
+  }
+
+  test("an object stored right after the 404 does not turn the miss into an error", async () => {
+    // The object is missing for the first request and there for every later
+    // one: another pod, or a fill in this process, stored it in between.
+    const { s3, st } = fakeS3((n) =>
+      n === 1 ? new Response(null, { status: 404 }) : new Response(null, { headers: { "content-length": "3", etag: '"x"' } }),
+    );
+    try {
+      expect(await st.get("go/m/@v/v1.0.0.zip")).toBeNull();
+      expect(s3.requests.length).toBe(1);
+      // The next lookup finds it.
+      expect((await st.get("go/m/@v/v1.0.0.zip"))!.size).toBe(3);
+    } finally {
+      s3.stop();
+    }
+  });
+
+  test("a failure that is not a 404 is an error, not a miss", async () => {
+    const { s3, st } = fakeS3(() => new Response(null, { status: 403 }));
+    try {
+      await expect(st.get("go/m/@v/v1.0.0.zip")).rejects.toThrow();
+    } finally {
+      s3.stop();
+    }
+  });
+});
+
 describe("redirect serve mode", () => {
   test("immutable hits redirect to a presigned URL when the backend supports it", async () => {
     const zip = bytes("zip");
