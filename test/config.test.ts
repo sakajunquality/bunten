@@ -8,6 +8,11 @@ describe("listen port", () => {
     expect(loadConfig({ BUNTEN_PORT: "9090" }).port).toBe(9090);
     expect(loadConfig({ BUNTEN_PORT: "0" }).port).toBe(0);
     expect(loadConfig({ BUNTEN_PORT: "9090" }).warnings).toEqual([]);
+    // Forms that worked before the value was checked keep working.
+    expect(loadConfig({ BUNTEN_PORT: " 9090 " }).port).toBe(9090);
+    expect(loadConfig({ BUNTEN_PORT: "0008080" }).port).toBe(8080);
+    expect(loadConfig({ BUNTEN_PORT: "  " }).port).toBe(8080);
+    expect(loadConfig({ BUNTEN_PORT: " tcp://172.20.12.34:8080" }).port).toBe(8080);
   });
 
   test("the variable Kubernetes sets for a Service named bunten is ignored with a warning", () => {
@@ -26,7 +31,7 @@ describe("listen port", () => {
   });
 
   test("anything else that is not a port stops startup", () => {
-    for (const v of ["http", "80a", "-1", "65536", "8080 ", "1e3", "0x50"]) {
+    for (const v of ["http", "80a", "-1", "65536", "0065536", "80 80", "8080.0", "1e3", "0x50"]) {
       expect(() => loadConfig({ BUNTEN_PORT: v })).toThrow(/BUNTEN_PORT must be a port number/);
     }
   });

@@ -164,7 +164,9 @@ const DEFAULT_PORT = 8080;
  * BUNTEN_PORT to a URL. That is not a setting: a port set in the pod spec
  * replaces it. It is ignored with a warning instead of stopping every pod.
  */
-function listenPort(v: string | undefined, warnings: string[]): number {
+function listenPort(raw: string | undefined, warnings: string[]): number {
+  // Spaces around the value and leading zeros have always been accepted.
+  const v = raw?.trim();
   if (v === undefined || v === "") return DEFAULT_PORT;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) {
     warnings.push(
@@ -173,8 +175,8 @@ function listenPort(v: string | undefined, warnings: string[]): number {
     );
     return DEFAULT_PORT;
   }
-  if (!/^\d{1,5}$/.test(v) || Number(v) > 65535) {
-    throw new Error(`BUNTEN_PORT must be a port number (0-65535), got ${JSON.stringify(v)}`);
+  if (!/^\d+$/.test(v) || Number(v) > 65535) {
+    throw new Error(`BUNTEN_PORT must be a port number (0-65535), got ${JSON.stringify(raw)}`);
   }
   return Number(v);
 }
