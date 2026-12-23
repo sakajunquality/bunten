@@ -179,6 +179,12 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 5;
 /** Writes of mutable bodies to storage that may be under way at one time. More are skipped. */
 const MAX_PENDING_STORES = 64;
+/**
+ * Lookups in storage that were given up for their time and have still not
+ * ended (storage takes no signal to stop one). With this many, storage is not
+ * asked for mutable bodies until some have ended.
+ */
+const MAX_ABANDONED_LOOKUPS = 16;
 
 export class Engine {
   private readonly lru: ByteLRU<CachedResponse>;
@@ -192,6 +198,8 @@ export class Engine {
   /** Streams that are decoding a gzip body for a client right now. */
   private clientDecodes = 0;
   private pendingStores = 0;
+  private pendingStoreBytes = 0;
+  private abandonedLookups = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
 
@@ -795,6 +803,8 @@ export class Engine {
    * what is stored cannot be used. A "not found" is left to the GET as well.
    */
   private async fromStore(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult | null> {
+    // Storage is not answering: do not add to the lookups it still holds.
+    if (this.abandonedLookups >= MAX_ABANDONED_LOOKUPS) return null;
     let res: Response;
     try {
       res = await this.fetchUpstream(adapter, upstream, { gzip: true, head: true });
@@ -819,14 +829,29 @@ export class Engine {
     // Real time, like the timeout of an upstream fetch, not the engine's clock.
     const deadline = Date.now() + this.opts.upstreamTimeoutMs;
     let obj: StoredObject | null;
+    let waiting = true;
+    let abandoned = false;
+    const pending = this.opts.storage.get(storeKey);
+    // If the deadline wins, the lookup goes on without us: it is counted
+    // until it ends, and an object that still arrives is let go.
+    pending.then(
+      (late) => {
+        if (abandoned) this.abandonedLookups--;
+        if (late && !waiting) cancelBody(late.body);
+      },
+      () => {
+        if (abandoned) this.abandonedLookups--;
+      },
+    );
     try {
-      const pending = this.opts.storage.get(storeKey);
-      // If the deadline wins, the object that still arrives is let go.
-      pending.then((late) => {
-        if (late && Date.now() >= deadline) cancelBody(late.body);
-      }, () => {});
       obj = await before(pending, deadline - Date.now(), "storage did not answer in time");
+      waiting = false;
     } catch (e) {
+      if (waiting && e instanceof DeadlineError) {
+        abandoned = true;
+        this.abandonedLookups++;
+      }
+      waiting = false;
       return unusable(e);
     }
     if (!obj) return null;
@@ -872,15 +897,19 @@ export class Engine {
    * making the response wait: the write starts in a later turn of the event
    * loop, after the caller has gone on with the response. The copy that is
    * written is taken from the mutable fetch budget, from now until the write
-   * has ended. Nothing depends on the write: with no room in the budget, or
-   * too many writes under way, it is skipped, and a failure is logged and
-   * counted.
+   * has ended. All writes together may hold half of that budget, so writes
+   * that storage does not finish leave the other half to fetches. Nothing
+   * depends on the write: with no room, or too many writes under way, it is
+   * skipped, and a failure is logged and counted.
    */
   private toStore(adapter: Adapter, key: string, validator: string, encoding: "gzip" | "identity", body: Uint8Array, contentType?: string): void {
     if (this.pendingStores >= MAX_PENDING_STORES) return;
+    const size = body.byteLength;
+    if (this.pendingStoreBytes + size > this.opts.mutableFetchBudgetBytes / 2) return;
     const hold = this.mutableBudget.open();
-    if (!hold.grow(body.byteLength)) return;
+    if (!hold.grow(size)) return;
     this.pendingStores++;
+    this.pendingStoreBytes += size;
     const storeKey = mutableStoreKey(adapter.name, key, validator, encoding);
     // Not a microtask: that would run, and copy the body into the Blob,
     // before the request that waits for this fetch goes on.
@@ -894,6 +923,7 @@ export class Engine {
         .finally(() => {
           hold.release();
           this.pendingStores--;
+          this.pendingStoreBytes -= size;
         });
     }, 0);
   }
@@ -1351,10 +1381,12 @@ async function gunzipInto(gz: Uint8Array, size: number): Promise<Uint8Array> {
   return out;
 }
 
-/** `p`, or a rejection with `what` if it has not settled after `ms`. */
+class DeadlineError extends Error {}
+
+/** `p`, or a rejection with a DeadlineError saying `what` if it has not settled after `ms`. */
 function before<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(what)), Math.max(0, ms));
+    const timer = setTimeout(() => reject(new DeadlineError(what)), Math.max(0, ms));
     p.then(
       (v) => {
         clearTimeout(timer);
@@ -1389,7 +1421,8 @@ async function readExactly(obj: StoredObject, ms: number): Promise<Uint8Array> {
       off += value.byteLength;
     }
   } catch (e) {
-    await reader.cancel().catch(() => {});
+    // Not awaited: a stream that never finishes its cancel must not hold the caller.
+    void reader.cancel().catch(() => {});
     throw e;
   }
   if (off !== obj.size) throw new Error(`it has ${off} bytes, storage said ${obj.size}`);

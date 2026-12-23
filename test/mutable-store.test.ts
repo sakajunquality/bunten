@@ -523,6 +523,81 @@ describe("the write to storage", () => {
   });
 });
 
+describe("storage that does not finish", () => {
+  test("writes that never end hold at most half of the mutable fetch budget", async () => {
+    // Not compressed, so that the size fetched is the size held.
+    const body = new TextEncoder().encode(doc("x"));
+    const up = upstream((req, path) => new Response(body, { headers: { "content-type": "application/json", etag: `"${path}"` } }));
+    let started = 0;
+    const storage: Storage = {
+      kind: "stuck",
+      get: async () => null,
+      putIfAbsent() {
+        started++;
+        return new Promise(() => {});
+      },
+    };
+    const max = body.byteLength;
+    const t = makeApp(up.url, {
+      env: { ...ON, BUNTEN_MUTABLE_MAX_FETCH_BYTES: `${max}B`, BUNTEN_MUTABLE_MAX_ENTRY_BYTES: `${max}B`, BUNTEN_MUTABLE_FETCH_BUDGET_BYTES: `${4 * max}B` },
+      storage,
+    });
+    for (let i = 0; i < 8; i++) {
+      // Every document is still fetched and served: the stuck writes leave room.
+      const r = await t.get(`/npm/pkg-${i}`);
+      expect(r.status).toBe(200);
+      await r.arrayBuffer();
+      await sleep(5);
+    }
+    // Two bodies are half of the budget.
+    expect(started).toBe(2);
+  });
+
+  test("lookups that never end are counted, and storage is no longer asked after 16 of them", async () => {
+    const state = { doc: doc("one"), etag: 'W/"v1"' };
+    const up = registry(state);
+    let gets = 0;
+    const storage: Storage = {
+      kind: "silent",
+      get() {
+        gets++;
+        return new Promise(() => {});
+      },
+      putIfAbsent: async () => true,
+    };
+    const t = makeApp(up.url, { env: { ...ON, BUNTEN_UPSTREAM_TIMEOUT: "20ms" }, storage });
+    for (let i = 0; i < 16; i++) {
+      const r = await t.get(`/npm/pkg-${i}`);
+      expect(r.status).toBe(200);
+      await r.arrayBuffer();
+    }
+    expect(gets).toBe(16);
+    const before = up.requests.length;
+    const r = await t.get("/npm/pkg-after");
+    expect(r.status).toBe(200);
+    // Not even the HEAD: straight to the GET.
+    expect(gets).toBe(16);
+    expect(methods(up).slice(before)).toEqual(["GET"]);
+  });
+
+  test("a stream whose cancel never ends does not hold the request", async () => {
+    const state = { doc: doc("one"), etag: 'W/"v1"' };
+    const up = registry(state);
+    const storage = fixed(() => ({
+      size: 100,
+      body: new ReadableStream<Uint8Array>({
+        cancel: () => new Promise<void>(() => {}),
+      }),
+    }));
+    const t = makeApp(up.url, { env: { ...ON, BUNTEN_UPSTREAM_TIMEOUT: "50ms" }, storage });
+    const started = Date.now();
+    const r = await t.get("/npm/is-odd");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(state.doc);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe("the shared store on each backend", () => {
   const state = { doc: doc("one"), etag: 'W/"v1"' };
 

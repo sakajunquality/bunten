@@ -171,16 +171,18 @@ read it from there.
   expires objects after some days.
 - **The write does not delay the response.** It starts after the request
   has gone on with its response, and its bytes are counted in
-  `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until it ends. With no room there, or
-  with 64 writes already under way, the write is skipped; a failed write is
+  `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until it ends. All writes together
+  hold at most half of that budget. With no room there, or with 64 writes
+  already under way, the write is skipped; a failed write is
   logged and counted in `bunten_storage_errors_total`. The next pod that
   fetches the document writes it.
 - **A stored body is checked like a fetched one.** It must have exactly the
   size storage announced, at most `BUNTEN_MUTABLE_MAX_FETCH_BYTES`, and it
   is read into the mutable fetch budget. A gzip body is decoded once to see
   that it is whole and within the same limit. The lookup and the read
-  together have the time of `BUNTEN_UPSTREAM_TIMEOUT`. A body that fails any
-  of this is not served; the document is fetched from upstream, and the
+  together have the time of `BUNTEN_UPSTREAM_TIMEOUT`; while 16 lookups that
+  ran out of time have still not ended, storage is not asked. A body that
+  fails any of this is not served; the document is fetched from upstream, and the
   failure is logged and counted.
 - **It needs an upstream that answers `HEAD` with an ETag.** The npm
   registry does. `proxy.golang.org` sends no ETag, so Go version lists are
