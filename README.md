@@ -43,12 +43,16 @@ Other behaviour:
 - **Conditional requests from clients.** bunten answers `If-None-Match` itself
   with 304. For `immutable` objects the ETag is derived from the storage key,
   because the bytes under a key never change. For `mutable` responses it is
-  upstream's ETag, or a content hash if upstream sent none.
+  upstream's ETag, or a hash of the stored bytes if upstream sent none. A
+  document that is held as gzip and sent decoded carries the weak form of
+  that ETag (`W/"..."`), because it is the same document in other bytes.
 - **Revalidation toward upstream.** When a `mutable` copy has expired and came
   with an ETag, bunten sends that ETag upstream as `If-None-Match`. A 304
   keeps the copy for another TTL and transfers no body; the response carries
-  `x-bunten-cache: REVALIDATED`. A copy without an ETag is fetched again in
-  full.
+  `x-bunten-cache: REVALIDATED`. A 304 that names another ETag confirms
+  nothing, and the document is fetched in full. `Last-Modified` and
+  `Cache-Control` of a 304 replace those of the copy. A copy without an ETag
+  is fetched again in full.
 - **Negative caching.** Upstream 404/410 answers can be cached for a short
   time. This is on by default for Go (1 min), because `GOPROXY=<bunten>,direct`
   makes repeated misses common, and for GitHub release assets (1 min).
@@ -164,23 +168,34 @@ depends on it. bunten chooses what it asks upstream for:
   that as gzip: `next` is 26 MB against 2 MB in the short install form. That
   is what crosses the NAT gateway, and what the memory cache has to hold.
 
+A gzip body is decoded once when it arrives, and the output is thrown away.
+This shows that it is a whole gzip stream and how large it is decoded. A body
+that does not decode, or decodes to more than
+`BUNTEN_MUTABLE_MAX_FETCH_BYTES`, is an upstream error (502) and is not
+cached: a few kilobytes of gzip can decode to gigabytes.
+
 A mutable response that is held as gzip is served in one of two ways:
 
 - A client that accepts gzip (npm, pnpm, Bun and the go command all do) gets
   the stored bytes with `Content-Encoding: gzip`.
-- For any other client the body is decoded as it is sent, one chunk at a time.
-  Such a response has no `Content-Length`.
+- For any other client the body is decoded as it is sent, a piece at a time,
+  so no decoded copy of the document is held. At most 8 such responses are
+  being sent at one time; a ninth request is answered `503` with
+  `Retry-After`. This path is for a request made by hand, not for a package
+  manager.
 
-Both carry `Vary: Accept-Encoding`. If upstream answers without compression,
-the response is stored and served uncompressed; bunten does not compress by
-itself. An encoding other than gzip was not asked for and is treated as an
-upstream error.
+Every mutable response carries `Vary: Accept, Accept-Encoding`: what is sent
+depends on the client's `Accept-Encoding`, and for an npm package document on
+its `Accept`. If upstream answers without compression, the response is stored
+and served uncompressed; bunten does not compress by itself. An encoding
+other than gzip was not asked for and is treated as an upstream error.
 
 To check an npm tarball, bunten has to read the package document, so it
-decodes it in memory for that moment. The decoded size has the same cap as a
-fetched body (`BUNTEN_MUTABLE_MAX_FETCH_BYTES`) and comes out of the same
-budget. A document that decodes to more than the cap cannot be read, and
-tarballs of that package are refused with 502.
+decodes it in memory. The decoded bytes are taken from
+`BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until the document has been parsed, and a
+request that finds no room there is answered `503`. The string and the
+objects the parser makes are not counted; at most
+`BUNTEN_MAX_CONCURRENT_FILLS` documents are being parsed at one time.
 
 ## Usage
 
@@ -388,7 +403,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MUTABLE_TTL` | `5m` | How long a mutable response stays fresh |
 | `BUNTEN_MUTABLE_CACHE_BYTES` | `256MiB` | Total memory budget for the mutable LRU. Counts bytes as stored (gzip when upstream compresses) |
 | `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` | `32MiB` | Largest mutable response kept in the LRU, as stored (larger ones are served but not cached) |
-| `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched, as it arrives; held in memory. Also the largest decoded package document bunten reads to check a tarball |
+| `BUNTEN_MUTABLE_MAX_FETCH_BYTES` | `128MiB` | Largest mutable upstream body fetched, as it arrives; held in memory. Also the largest size a gzip body may decode to |
 | `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
 | `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
 | `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least twice `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |

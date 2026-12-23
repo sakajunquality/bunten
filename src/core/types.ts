@@ -25,6 +25,8 @@ export interface CachedResponse {
   body: Uint8Array;
   /** Content-Encoding of `body`. Absent for a body that is not encoded. */
   encoding?: "gzip";
+  /** Size of the decoded body, measured when a gzip body was fetched. Absent for a body that is not encoded. */
+  decodedSize?: number;
   /** Selected upstream headers forwarded to clients (content-type, last-modified, cache-control). */
   headers: Record<string, string>;
   /** ETag served to clients (upstream's, or a content hash if upstream sent none). */
@@ -35,9 +37,14 @@ export interface CachedResponse {
   fetchedAt: number;
 }
 
-/** A mutable resource as a resolver reads it: the decoded body. */
+/**
+ * A mutable resource as a resolver reads it: the decoded body. The bytes may
+ * be a copy made for this reader and counted against a budget, so the reader
+ * calls `release()` when it has finished with them (parsed and looked up).
+ */
 export interface MutableDocument {
   body: Uint8Array;
+  release(): void;
 }
 
 /** Hooks an ingest-digest resolver may use (e.g. to look up package metadata). */
@@ -45,7 +52,8 @@ export interface VerifyContext {
   /**
    * Fetch a mutable resource through the normal mutable cache.
    * `forceRefresh` skips a fresh in-memory copy and goes to upstream.
-   * Returns null if the resource cannot be obtained.
+   * Returns null if the resource cannot be obtained. The caller releases
+   * the document it gets.
    */
   fetchMutable(
     key: string,

@@ -48,7 +48,7 @@ describe("mutable responses are fetched and kept as gzip", () => {
     expect(r.status).toBe(200);
     expect(r.headers.get("x-bunten-cache")).toBe("MISS");
     expect(r.headers.get("content-encoding")).toBe("gzip");
-    expect(r.headers.get("vary")).toBe("accept-encoding");
+    expect(r.headers.get("vary")).toBe("accept, accept-encoding");
     expect(r.headers.get("content-type")).toBe("application/json");
     const body = await bytesOf(r);
     expect(body).toEqual(gzip(DOC));
@@ -69,15 +69,83 @@ describe("mutable responses are fetched and kept as gzip", () => {
       const r = await t.get("/npm/is-odd", { headers });
       expect(r.headers.get("x-bunten-cache")).toBe("HIT");
       expect(r.headers.get("content-encoding")).toBeNull();
-      expect(r.headers.get("vary")).toBe("accept-encoding");
-      // The length is not known before the body is decoded.
-      expect(r.headers.get("content-length")).toBeNull();
+      expect(r.headers.get("vary")).toBe("accept, accept-encoding");
+      // The decoded size was measured when the document was fetched.
+      expect(r.headers.get("content-length")).toBe(String(DOC.length));
       expect(await r.text()).toBe(DOC);
     }
     // One upstream fetch served both forms.
     expect(up.requests.length).toBe(1);
-    // Decoded bytes are counted as they go out.
     expect(t.app.metrics.bytesServed.get({ ecosystem: "npm", class: "mutable" })).toBe(served + 4 * DOC.length);
+  });
+
+  test("the decoded form has the weak form of the ETag", async () => {
+    // A strong ETag names one sequence of bytes: the gzip one.
+    const up = gzipUpstream({ doc: DOC, etag: '"v1"' });
+    const t = makeApp(up.url);
+    const gz = await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } });
+    expect(gz.headers.get("etag")).toBe('"v1"');
+    const plain = await t.get("/npm/is-odd");
+    expect(plain.headers.get("etag")).toBe('W/"v1"');
+    expect(await plain.text()).toBe(DOC);
+    const head = await t.get("/npm/is-odd", { method: "HEAD" });
+    expect(head.headers.get("etag")).toBe('W/"v1"');
+    // If-None-Match compares weakly: either tag answers for either form.
+    for (const enc of ["gzip", "identity"]) {
+      for (const tag of ['"v1"', 'W/"v1"']) {
+        const r = await t.get("/npm/is-odd", { headers: { "accept-encoding": enc, "if-none-match": tag } });
+        expect(r.status).toBe(304);
+        expect(r.headers.get("etag")).toBe(enc === "gzip" ? '"v1"' : 'W/"v1"');
+        expect(r.headers.get("vary")).toBe("accept, accept-encoding");
+      }
+    }
+  });
+
+  test("a document without an upstream ETag gets one from its bytes, weak for the decoded form", async () => {
+    const up = gzipUpstream({ doc: DOC, etag: null });
+    const t = makeApp(up.url);
+    const gz = (await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } })).headers.get("etag")!;
+    expect(gz).toMatch(/^"[0-9a-z-]+"$/);
+    expect((await t.get("/npm/is-odd")).headers.get("etag")).toBe(`W/${gz}`);
+  });
+
+  test("only a few bodies are decoded for clients at one time", async () => {
+    const up = gzipUpstream({ doc: DOC, etag: 'W/"v1"' });
+    const t = makeApp(up.url);
+    const labels = { ecosystem: "npm", class: "mutable" };
+    const gone = new AbortController();
+    const open: Response[] = [];
+    for (let i = 0; i < 8; i++) {
+      const r = await t.get("/npm/is-odd", i === 2 ? { signal: gone.signal } : {});
+      expect(r.status).toBe(200);
+      open.push(r);
+    }
+    // Eight clients have not read their body yet. The ninth is turned away.
+    const refused = await t.get("/npm/is-odd");
+    expect(refused.status).toBe(503);
+    expect(t.app.metrics.overloadRejections.get(labels)).toBe(1);
+    // Requests that send no decoded body are not affected.
+    expect((await t.get("/npm/is-odd", { method: "HEAD" })).status).toBe(200);
+    expect((await t.get("/npm/is-odd", { headers: { "if-none-match": 'W/"v1"' } })).status).toBe(304);
+    const gz = await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } });
+    expect(gunzipText(await bytesOf(gz))).toBe(DOC);
+    expect((await t.get("/npm/is-odd")).status).toBe(503);
+
+    // A body read to its end, a cancelled body and a client that went away
+    // each give their place back.
+    expect(await open[0]!.text()).toBe(DOC);
+    await open[1]!.body!.cancel();
+    gone.abort();
+    const next: Response[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await t.get("/npm/is-odd");
+      expect(r.status).toBe(200);
+      next.push(r);
+    }
+    expect((await t.get("/npm/is-odd")).status).toBe(503);
+    for (const r of [...open.slice(3), ...next]) expect(await r.text()).toBe(DOC);
+    expect((await t.get("/npm/is-odd")).status).toBe(200);
+    expect(up.requests.length).toBe(1);
   });
 
   test("HEAD and If-None-Match work for both forms", async () => {
@@ -92,7 +160,7 @@ describe("mutable responses are fetched and kept as gzip", () => {
     const plainHead = await t.get("/npm/is-odd", { method: "HEAD" });
     expect(plainHead.status).toBe(200);
     expect(plainHead.headers.get("content-encoding")).toBeNull();
-    expect(plainHead.headers.get("content-length")).toBeNull();
+    expect(plainHead.headers.get("content-length")).toBe(String(DOC.length));
     expect(await plainHead.text()).toBe("");
 
     for (const enc of ["gzip", "identity"]) {
@@ -108,7 +176,7 @@ describe("mutable responses are fetched and kept as gzip", () => {
     const t = makeApp(up.url);
     const r = await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } });
     expect(r.headers.get("content-encoding")).toBeNull();
-    expect(r.headers.get("vary")).toBeNull();
+    expect(r.headers.get("vary")).toBe("accept, accept-encoding");
     expect(r.headers.get("content-length")).toBe(String(DOC.length));
     expect(await r.text()).toBe(DOC);
   });
@@ -130,28 +198,72 @@ describe("mutable responses are fetched and kept as gzip", () => {
     expect(gunzipText(await bytesOf(ok))).toBe(DOC);
   });
 
-  test("a body marked gzip that is not gzip is refused, not handed on as gzip", async () => {
-    const up = upstream(() => new Response(DOC, { headers: { ...JSON_TYPE, "content-encoding": "gzip" } }));
+  test("a body marked gzip that does not decode is refused, for every client, and not cached", async () => {
+    const whole = gzip(DOC);
+    const cut = whole.subarray(0, whole.byteLength - 12);
+    const badCrc = whole.slice();
+    badCrc[badCrc.byteLength - 6]! ^= 0xff;
+    const badLength = whole.slice();
+    badLength[badLength.byteLength - 1]! ^= 0x01;
+    const trailing = new Uint8Array(whole.byteLength + 3);
+    trailing.set(whole);
+    trailing.set([1, 2, 3], whole.byteLength);
+    let body: Uint8Array<ArrayBuffer> = whole;
+    const up = upstream(() => new Response(body, { headers: { ...JSON_TYPE, "content-encoding": "gzip" } }));
     const t = makeApp(up.url);
-    const r = await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } });
-    expect(r.status).toBe(502);
-    expect(await r.text()).toContain("marked gzip but is not gzip");
-    // Nothing was cached: the next request asks upstream again.
-    await t.get("/npm/is-odd");
-    expect(up.requests.length).toBe(2);
+    let asked = 0;
+    // Each of them starts like gzip, except the first.
+    for (body of [text(DOC), cut, badCrc, badLength, trailing]) {
+      for (const enc of ["gzip", "identity"]) {
+        const r = await t.get("/npm/is-odd", { headers: { "accept-encoding": enc } });
+        expect(r.status).toBe(502);
+        expect(await r.text()).toContain("upstream gzip body cannot be decoded");
+        // Nothing was cached: every request asked upstream.
+        expect(up.requests.length).toBe(++asked);
+      }
+    }
+    expect(t.app.metrics.upstreamErrors.get({ ecosystem: "npm" })).toBe(10);
+    body = whole;
+    expect((await t.get("/npm/is-odd")).status).toBe(200);
   });
 
-  test("the size limits count the bytes as stored", async () => {
+  test("a gzip body of several members is one document for both kinds of client", async () => {
+    const half = DOC.length >> 1;
+    const a = gzip(DOC.slice(0, half));
+    const b = gzip(DOC.slice(half));
+    const both = new Uint8Array(a.byteLength + b.byteLength);
+    both.set(a);
+    both.set(b, a.byteLength);
+    const up = upstream(() => new Response(both, { headers: { ...JSON_TYPE, "content-encoding": "gzip" } }));
+    const t = makeApp(up.url);
+    const gz = await t.get("/npm/is-odd", { headers: { "accept-encoding": "gzip" } });
+    expect(await bytesOf(gz)).toEqual(both);
+    const plain = await t.get("/npm/is-odd");
+    expect(plain.headers.get("content-length")).toBe(String(DOC.length));
+    expect(await plain.text()).toBe(DOC);
+  });
+
+  test("the entry limit counts the bytes as stored; the fetch limit also caps the decoded size", async () => {
     const doc = JSON.stringify({ name: "big", pad: "x".repeat(200_000) });
     expect(gzip(doc).byteLength).toBeLessThan(4096);
     const up = gzipUpstream({ doc, etag: null });
-    // The decoded document is larger than both limits; its gzip form fits.
-    const t = makeApp(up.url, { env: { BUNTEN_MUTABLE_MAX_ENTRY_BYTES: "4KiB", BUNTEN_MUTABLE_MAX_FETCH_BYTES: "8KiB" } });
+    // The decoded document is larger than the entry limit; its gzip form fits.
+    const t = makeApp(up.url, { env: { BUNTEN_MUTABLE_MAX_ENTRY_BYTES: "4KiB" } });
     expect((await t.get("/npm/big", { headers: { "accept-encoding": "gzip" } })).status).toBe(200);
     const again = await t.get("/npm/big");
     expect(again.headers.get("x-bunten-cache")).toBe("HIT");
     expect(await again.text()).toBe(doc);
     expect(up.requests.length).toBe(1);
+
+    // A few KiB on the wire that decode to more than a fetched body may have:
+    // refused when it arrives, for gzip clients too, and not cached.
+    const small = makeApp(up.url, { env: { BUNTEN_MUTABLE_MAX_FETCH_BYTES: "8KiB" } });
+    for (const enc of ["gzip", "identity"]) {
+      const r = await small.get("/npm/big", { headers: { "accept-encoding": enc } });
+      expect(r.status).toBe(502);
+      expect(await r.text()).toContain("upstream body decodes to more than 8192 bytes");
+    }
+    expect(up.requests.length).toBe(3);
   });
 
   test("immutable objects are still fetched as identity", async () => {
@@ -206,6 +318,41 @@ describe("an expired mutable copy is revalidated", () => {
     expect(t.app.metrics.cache.get({ ...labels, result: "miss" })).toBe(2);
   });
 
+  test("a 304 for another ETag does not confirm the copy; one without an ETag does", async () => {
+    let answer: Record<string, string> = { etag: 'W/"v2"' };
+    const up = upstream((req) => {
+      if (req.headers.get("if-none-match") !== null) return new Response(null, { status: 304, headers: answer });
+      return new Response(gzip(DOC), { headers: { ...JSON_TYPE, "content-encoding": "gzip", etag: 'W/"v1"', "last-modified": "Mon, 01 Jan 2024 00:00:00 GMT" } });
+    });
+    const t = makeApp(up.url, { env: { BUNTEN_MUTABLE_TTL: "5m" } });
+    await t.get("/npm/is-odd");
+
+    // The 304 names an ETag we did not ask about: the document is fetched in full.
+    t.clock.now += 6 * 60_000;
+    const r = await t.get("/npm/is-odd");
+    expect(r.headers.get("x-bunten-cache")).toBe("MISS");
+    expect(await r.text()).toBe(DOC);
+    expect(up.requests.length).toBe(3);
+    expect(up.requests[1]!.headers.get("if-none-match")).toBe('W/"v1"');
+    expect(up.requests[2]!.headers.get("if-none-match")).toBeNull();
+
+    // A 304 for our ETag, in its strong form or with no ETag at all, keeps the copy.
+    for (answer of [{ etag: '"v1"' }, {}]) {
+      t.clock.now += 6 * 60_000;
+      expect((await t.get("/npm/is-odd")).headers.get("x-bunten-cache")).toBe("REVALIDATED");
+    }
+    expect(up.requests.length).toBe(5);
+
+    // Headers a 304 brings replace those of the copy; the others stay.
+    answer = { etag: 'W/"v1"', "last-modified": "Tue, 02 Jan 2024 00:00:00 GMT", "content-type": "text/plain" };
+    t.clock.now += 6 * 60_000;
+    const r2 = await t.get("/npm/is-odd");
+    expect(r2.headers.get("x-bunten-cache")).toBe("REVALIDATED");
+    expect(r2.headers.get("last-modified")).toBe("Tue, 02 Jan 2024 00:00:00 GMT");
+    expect(r2.headers.get("content-type")).toBe("application/json");
+    expect(r2.headers.get("etag")).toBe('W/"v1"');
+  });
+
   test("a copy that came without an ETag is fetched again in full", async () => {
     const up = gzipUpstream({ doc: DOC, etag: null });
     const t = makeApp(up.url, { env: { BUNTEN_MUTABLE_TTL: "5m" } });
@@ -233,6 +380,35 @@ describe("an expired mutable copy is revalidated", () => {
     fail = true;
     t.clock.now += 6 * 60_000;
     const r = await t.get("/npm/is-odd");
+    expect(r.headers.get("x-bunten-cache")).toBe("STALE");
+    expect(await r.text()).toBe(DOC);
+  });
+
+  test("the stale copy is served even if it was evicted while upstream was asked", async () => {
+    const other = JSON.stringify({ name: "other", pad: Array.from({ length: 3000 }, (_, i) => i * 7919).join("-") });
+    let held: { release: () => void } | null = null;
+    let fail = false;
+    const up = upstream(async (_req, path) => {
+      if (fail && path === "/is-odd") {
+        await new Promise<void>((release) => (held = { release }));
+        return new Response("down", { status: 503 });
+      }
+      return new Response(gzip(path === "/is-odd" ? DOC : other), { headers: { ...JSON_TYPE, "content-encoding": "gzip", etag: 'W/"v1"' } });
+    });
+    // Room for one of the two documents, not both.
+    const room = Math.max(gzip(DOC).byteLength, gzip(other).byteLength) + 600;
+    const t = makeApp(up.url, { env: { BUNTEN_MUTABLE_TTL: "5m", BUNTEN_MUTABLE_CACHE_BYTES: String(room) } });
+    await t.get("/npm/is-odd");
+    fail = true;
+    t.clock.now += 6 * 60_000;
+    const pending = t.get("/npm/is-odd");
+    while (held === null) await Bun.sleep(1);
+    // Another document pushes the expired copy out of the cache.
+    expect((await t.get("/npm/other")).status).toBe(200);
+    expect((await t.get("/npm/other")).headers.get("x-bunten-cache")).toBe("HIT");
+    (held as { release: () => void }).release();
+    const r = await pending;
+    expect(r.status).toBe(200);
     expect(r.headers.get("x-bunten-cache")).toBe("STALE");
     expect(await r.text()).toBe(DOC);
   });
@@ -289,6 +465,42 @@ describe("npm verification reads gzip metadata", () => {
     expect(r.status).toBe(502);
     expect(await r.text()).toContain("no version in metadata");
     expect(t.storage.has("npm/tarballs/is-odd/is-odd-9.9.9.tgz")).toBe(false);
+  });
+
+  test("a package first seen as missing is looked up again when a tarball of it is asked for", async () => {
+    let published = false;
+    const inner = registry({ versions: ["1.0.0"], etag: 'W/"a"' });
+    const up = upstream((req, path) => (published ? fetch(inner.url + path, { headers: req.headers, decompress: false }) : new Response("not found", { status: 404 })));
+    const t = makeApp(up.url, { env: { BUNTEN_NPM_NEGATIVE_TTL: "10m" } });
+    expect((await t.get("/npm/is-odd")).status).toBe(404);
+    expect((await t.get("/npm/is-odd")).headers.get("x-bunten-cache")).toBe("NEGATIVE");
+    published = true;
+    // The remembered 404 does not answer for the forced look at upstream.
+    const r = await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz");
+    expect(r.status).toBe(200);
+    expect(await bytesOf(r)).toEqual(tarball);
+  });
+
+  test("the decoded document is counted against the fetch budget until it has been read", async () => {
+    // A few KiB as gzip, 2 MiB decoded.
+    const doc = (versions: Record<string, unknown>) => JSON.stringify({ name: "is-odd", pad: "x".repeat(2 * 1024 * 1024), versions });
+    const up = registry({ versions: ["1.0.0", "2.0.0", "3.0.0"], etag: 'W/"a"' }, { doc });
+    // Room for two decoded copies, not for three.
+    const env = { BUNTEN_MUTABLE_MAX_FETCH_BYTES: "2200KiB", BUNTEN_MUTABLE_FETCH_BUDGET_BYTES: "4400KiB" };
+    const paths = ["1.0.0", "2.0.0", "3.0.0"].map((v) => `/npm/is-odd/-/is-odd-${v}.tgz`);
+
+    // One after another: each reader gives its copy back when it has read it.
+    const t = makeApp(up.url, { env });
+    for (const path of paths) expect((await t.get(path)).status).toBe(200);
+
+    // Three at once: the third finds no room. That is "no capacity", not
+    // "bad metadata", and nothing is stored for it.
+    const busy = makeApp(up.url, { env });
+    const statuses = (await Promise.all(paths.map((path) => busy.get(path)))).map((r) => r.status);
+    expect(statuses.sort()).toEqual([200, 200, 503]);
+    expect(busy.app.metrics.integrityFailures.get({ ecosystem: "npm" })).toBe(0);
+    // The budget is whole again afterwards.
+    for (const path of paths) expect((await busy.get(path)).status).toBe(200);
   });
 
   test("metadata that decodes to more than BUNTEN_MUTABLE_MAX_FETCH_BYTES is not read", async () => {
