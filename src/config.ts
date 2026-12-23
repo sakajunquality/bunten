@@ -3,6 +3,7 @@
  * `bun run src/main.ts` works with no configuration (fs storage in ./data).
  */
 
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRepo } from "./adapters/github.ts";
@@ -196,10 +197,9 @@ function isServiceLink(v: string, env: Env): boolean {
   if (!host || !port) return false;
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return false;
   // The host is an IP address. An IPv6 address, and only that, is in brackets in the URL.
-  const v4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
-  const v6 = !v4 && host.includes(":") && /^[0-9a-f:.]+$/i.test(host);
-  if (!v4 && !v6) return false;
-  const address = v6 ? `[${host}]:${port}` : `${host}:${port}`;
+  const family = isIP(host);
+  if (family === 0) return false;
+  const address = family === 6 ? `[${host}]:${port}` : `${host}:${port}`;
   return ["tcp", "udp", "sctp"].some((protocol) => v === `${protocol}://${address}`);
 }
 
