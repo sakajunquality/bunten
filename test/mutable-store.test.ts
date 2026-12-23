@@ -580,6 +580,30 @@ describe("storage that does not finish", () => {
     expect(methods(up).slice(before)).toEqual(["GET"]);
   });
 
+  test("a body that is ready but arrives in many pieces is given up when its time is over", async () => {
+    const state = { doc: doc("one"), etag: 'W/"v1"' };
+    const up = registry(state);
+    const good = gzip(state.doc);
+    let pulled = 0;
+    const storage = fixed(() => ({
+      size: good.byteLength,
+      // One byte at a time, each ready at once, and each pull uses up real time.
+      body: new ReadableStream<Uint8Array>({
+        pull(c) {
+          const until = Date.now() + 5;
+          while (Date.now() < until);
+          c.enqueue(good.slice(pulled, pulled + 1));
+          if (++pulled === good.byteLength) c.close();
+        },
+      }),
+    }));
+    const t = makeApp(up.url, { env: { ...ON, BUNTEN_UPSTREAM_TIMEOUT: "40ms" }, storage });
+    const r = await t.get("/npm/is-odd");
+    expect(r.headers.get("x-bunten-cache")).toBe("MISS");
+    expect(await r.text()).toBe(state.doc);
+    expect(pulled).toBeLessThan(good.byteLength);
+  });
+
   test("a stream whose cancel never ends does not hold the request", async () => {
     const state = { doc: doc("one"), etag: 'W/"v1"' };
     const up = registry(state);

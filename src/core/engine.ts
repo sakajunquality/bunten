@@ -1418,6 +1418,8 @@ async function readExactly(obj: StoredObject, ms: number): Promise<Uint8Array> {
   let off = 0;
   try {
     for (;;) {
+      // Looked at here too: a read that is ready settles before a timer of 0 ms fires.
+      if (Date.now() >= deadline) throw new DeadlineError("storage did not send the body in time");
       const { done, value } = await before(reader.read(), deadline - Date.now(), "storage did not send the body in time");
       if (done) break;
       if (off + value.byteLength > obj.size) throw new Error(`it has more bytes than the ${obj.size} storage said`);

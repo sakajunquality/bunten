@@ -172,7 +172,9 @@ read it from there.
 - **The write does not delay the response.** It starts after the request
   has gone on with its response, and its bytes are counted in
   `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until it ends. All writes together
-  hold at most half of that budget. With no room there, or with 64 writes
+  hold at most half of that budget, so with a budget near its minimum (twice
+  `BUNTEN_MUTABLE_MAX_FETCH_BYTES`) a large fetch can get 503 while writes
+  are under way. With no room there, or with 64 writes
   already under way, the write is skipped; a failed write is
   logged and counted in `bunten_storage_errors_total`. The next pod that
   fetches the document writes it.
