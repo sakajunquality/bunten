@@ -20,7 +20,7 @@
  */
 
 import { safeSegments } from "../core/path.ts";
-import type { Adapter, Route } from "../core/types.ts";
+import type { Adapter, Route, RuleGrammar } from "../core/types.ts";
 
 /** GitHub user or organization name. */
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -44,6 +44,16 @@ export function parseRepo(entry: string): string | null {
   if (!OWNER_RE.test(owner) || !REPO_RE.test(repo) || repo === "." || repo === "..") return null;
   return entry;
 }
+
+/**
+ * Policy rules name a repository as "owner/repo" and a release by its tag. The
+ * policy compares the name in lowercase, as the route's subject has it.
+ */
+export const githubRules: RuleGrammar = {
+  name: (s) => parseRepo(s) !== null,
+  prefix: (s) => OWNER_RE.test(s),
+  version: (s) => TAG_RE.test(s),
+};
 
 export function createGithubAdapter(opts: {
   upstream: string;
@@ -100,5 +110,7 @@ export function classifyGithub(path: string, repos: ReadonlyMap<string, string>)
     key: `github/${name}/${tag}/${asset}`,
     upstream: { path: `/${configured}/releases/download/${tag}/${asset}` },
     contentType: "application/octet-stream",
+    // The lowercase name, as in the key: every spelling of a repository is one subject.
+    subject: { name, version: tag },
   };
 }

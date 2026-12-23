@@ -6,6 +6,8 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRepo } from "./adapters/github.ts";
+import { parseRule, type PolicyConfig, type PolicyMode, type Rule } from "./core/policy.ts";
+import { assertSafeKey } from "./storage/types.ts";
 
 export interface AdapterConfig {
   enabled: boolean;
@@ -68,16 +70,18 @@ export interface Config {
     /** Hosts ("host" or "host:port") a release download may be redirected to. */
     redirectHosts: string[];
   };
+  /** The deny list, the private names and the minimum release age. */
+  policy: PolicyConfig;
 }
 
 type Env = Record<string, string | undefined>;
 
 export function parseDuration(s: string): number {
-  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s.trim());
-  if (!m) throw new Error(`invalid duration: ${JSON.stringify(s)} (use e.g. 500ms, 30s, 5m, 1h)`);
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/.exec(s.trim());
+  if (!m) throw new Error(`invalid duration: ${JSON.stringify(s)} (use e.g. 500ms, 30s, 5m, 1h, 7d)`);
   const n = Number(m[1]);
   const unit = m[2] ?? "ms";
-  const mult = unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : unit === "s" ? 1000 : 1;
+  const mult = unit === "d" ? 86_400_000 : unit === "h" ? 3_600_000 : unit === "m" ? 60_000 : unit === "s" ? 1000 : 1;
   return Math.round(n * mult);
 }
 
@@ -154,6 +158,59 @@ function redirectHosts(s: string): string[] {
 
 const ADAPTER_NAMES = ["npm", "go", "github"];
 
+/** Parse a comma-separated list of policy rules. An invalid rule is an error, never skipped. */
+function rules(name: string, s: string, check?: (rule: Rule) => string | null): Rule[] {
+  return list(s).map((entry) => {
+    let rule: Rule;
+    try {
+      rule = parseRule(entry);
+    } catch (e) {
+      throw new Error(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const problem = check?.(rule) ?? null;
+    if (problem !== null) throw new Error(`${name}: ${JSON.stringify(entry)}: ${problem}`);
+    return rule;
+  });
+}
+
+function policyMode(name: string, s: string): PolicyMode {
+  if (s !== "enforce" && s !== "audit") throw new Error(`${name} must be enforce or audit (got ${s})`);
+  return s;
+}
+
+const MAX_DENY_REFRESH_MS = 86_400_000;
+
+/**
+ * The minimum release age. A number without a unit is refused unless it is 0:
+ * it would be read as milliseconds, and "7" meant as seven days would turn the
+ * check off in all but name.
+ */
+function minReleaseAge(s: string): number {
+  const ms = parseDuration(s);
+  if (ms !== 0 && /^[\d.]+$/.test(s.trim())) {
+    throw new Error(`BUNTEN_MIN_RELEASE_AGE needs a unit, for example 7d (got ${s}, which would mean milliseconds)`);
+  }
+  return ms;
+}
+
+/**
+ * Check the storage key of the deny object. Its first segment must not be an
+ * adapter's name: every key bunten writes for a client request starts with
+ * one, so no request can make bunten write the object the policy is read from.
+ */
+function denyObjectKey(key: string): string {
+  try {
+    assertSafeKey(key);
+  } catch {
+    throw new Error(`BUNTEN_DENY_OBJECT: ${JSON.stringify(key)} is not a safe storage key (use e.g. policy/deny.txt)`);
+  }
+  const first = key.split("/")[0]!;
+  if (ADAPTER_NAMES.includes(first.toLowerCase())) {
+    throw new Error(`BUNTEN_DENY_OBJECT: the key must not be under ${first}/, where cached objects are written (use e.g. policy/deny.txt)`);
+  }
+  return key;
+}
+
 export function loadConfig(env: Env = process.env): Config {
   const get = (k: string, d: string) => {
     const v = env[k];
@@ -190,6 +247,27 @@ export function loadConfig(env: Env = process.env): Config {
     if (n < least) throw new Error(`${name} must be at least ${leastName} (${least} bytes), got ${v}`);
     return n;
   };
+  const denyObject = opt("BUNTEN_DENY_OBJECT");
+  const denyRefreshMs = parseDuration(get("BUNTEN_DENY_REFRESH", "1m"));
+  // The upper bound keeps the value far below what a timer can hold.
+  if (denyRefreshMs < 1 || denyRefreshMs > MAX_DENY_REFRESH_MS) {
+    throw new Error(`BUNTEN_DENY_REFRESH must be greater than 0 and at most 1d (got ${get("BUNTEN_DENY_REFRESH", "1m")})`);
+  }
+  const policy: PolicyConfig = {
+    deny: rules("BUNTEN_DENY", get("BUNTEN_DENY", "")),
+    denyObject: denyObject === undefined ? undefined : denyObjectKey(denyObject),
+    denyRefreshMs,
+    denyMode: policyMode("BUNTEN_DENY_MODE", get("BUNTEN_DENY_MODE", "enforce")),
+    minReleaseAgeMs: minReleaseAge(get("BUNTEN_MIN_RELEASE_AGE", "0")),
+    minReleaseAgeExclude: rules("BUNTEN_MIN_RELEASE_AGE_EXCLUDE", get("BUNTEN_MIN_RELEASE_AGE_EXCLUDE", ""), (r) =>
+      r.ecosystem === "npm" ? null : "only npm rules are allowed here; the minimum release age covers npm only",
+    ),
+    minReleaseAgeMode: policyMode("BUNTEN_MIN_RELEASE_AGE_MODE", get("BUNTEN_MIN_RELEASE_AGE_MODE", "enforce")),
+    private: rules("BUNTEN_PRIVATE", get("BUNTEN_PRIVATE", ""), (r) =>
+      r.kind === "version" ? "a private rule names a package or a prefix, without a version" : null,
+    ),
+  };
+
   const maxObjectBytes = parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB"));
   const mutableMaxFetchBytes = parseBytes(get("BUNTEN_MUTABLE_MAX_FETCH_BYTES", "128MiB"));
 
@@ -245,5 +323,6 @@ export function loadConfig(env: Env = process.env): Config {
       repos,
       redirectHosts: redirectHosts(get("BUNTEN_GITHUB_REDIRECT_HOSTS", "release-assets.githubusercontent.com")),
     },
+    policy,
   };
 }

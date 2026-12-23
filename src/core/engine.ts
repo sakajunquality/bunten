@@ -18,6 +18,10 @@
  *  2. the leader takes a slot of the global fill semaphore (bounded queue,
  *     503 when full);
  *  3. the expected digest, if the route has one, is resolved BEFORE downloading;
+ *     the metadata that gives the digest also names the version, and the
+ *     policy may refuse the fill on it (a denied version). A minimum release
+ *     age is checked when the upstream response arrives, on its Last-Modified
+ *     header, before a byte of the body is kept;
  *  4. the upstream body is streamed to a spool file while being hashed, capped
  *     at maxObjectBytes, and all spool files together at spoolMaxBytes;
  *  5. on digest match the spool file is put-if-absent into storage, and the
@@ -45,15 +49,18 @@ import type { Storage, StoredObject } from "../storage/types.ts";
 import { BudgetExceededError, ByteBudget, type Reservation } from "./budget.ts";
 import { ByteLRU } from "./lru.ts";
 import type { CacheResult, Metrics } from "./metrics.ts";
+import { type FillPolicy, parseHttpDate, parseReleaseTime } from "./policy.ts";
 import { QueueFullError, Semaphore } from "./semaphore.ts";
 import { SingleFlight } from "./singleflight.ts";
 import { ensureSpoolDir } from "./spool.ts";
-import type { Adapter, CachedResponse, DigestAlgorithm, ExpectedDigest, Route, UpstreamRequest, VerifyContext } from "./types.ts";
+import type { Adapter, CachedResponse, DigestAlgorithm, ExpectedDigest, Release, ReleaseTime, Route, UpstreamRequest, VerifyContext } from "./types.ts";
 import pkg from "../../package.json" with { type: "json" };
 
 export interface EngineOptions {
   storage: Storage;
   metrics: Metrics;
+  /** Asked during a fill, once the metadata has named the version. The request-path checks are the server's. */
+  policy: FillPolicy;
   mutableTtlMs: number;
   mutableCacheBytes: number;
   mutableMaxEntryBytes: number;
@@ -93,6 +100,8 @@ type MutableResult =
 
 type FillResult =
   | { kind: "stored" }
+  /** The policy refused the fill. Nothing was spooled or stored, and nothing is remembered. */
+  | { kind: "refused"; reason: string }
   | { kind: "gone"; status: number }
   | { kind: "error"; reason: string }
   | { kind: "busy" };
@@ -183,6 +192,8 @@ export class Engine {
         if (!obj) return textResponse(502, "bad gateway: object missing from storage after store", "MISS");
         return this.serveStored(req, route.key, obj, etag, headers, labels, "MISS");
       }
+      case "refused":
+        return textResponse(403, r.reason, "MISS");
       case "gone":
         return textResponse(r.status, "not found upstream", "MISS");
       case "error":
@@ -221,6 +232,7 @@ export class Engine {
   private async fillImmutable(adapter: Adapter, route: Extract<Route, { class: "immutable" }>): Promise<FillResult> {
     // Resolve the expected digest before downloading anything (fail early).
     let expected: Extract<ExpectedDigest, { ok: true }> | null = null;
+    let release: Release | undefined;
     if (route.expectedDigest) {
       let d: ExpectedDigest;
       try {
@@ -233,14 +245,17 @@ export class Engine {
       }
       if (!d.ok) return this.verificationFailed(adapter, route.key, d.reason);
       expected = d;
+      // The metadata has named the version this object belongs to. The policy
+      // decides on it before upstream is asked for the object.
+      release = d.release;
+      if (release && route.subject) {
+        const refusal = this.opts.policy.checkFill(adapter.name, route.subject, release);
+        if (refusal !== null) return { kind: "refused", reason: refusal };
+      }
     }
 
-    const up = await this.openUpstream(adapter, route.upstream);
-    if (up.kind === "gone") {
-      this.negativeStore(adapter, route.key, up.status);
-      return up;
-    }
-    if (up.kind === "error") return up;
+    const up = await this.openForFill(adapter, route, release);
+    if (up.kind !== "ok") return up;
 
     const spoolPath = join(this.opts.spoolDir, `${randomUUID()}.part`);
     // Held until the spool file is deleted.
@@ -280,6 +295,57 @@ export class Engine {
       if (deleted) hold.release();
       else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
+  }
+
+  /**
+   * Open the upstream object for a fill, or say why the fill ends here. This
+   * is where a minimum release age is checked: on the response's
+   * Last-Modified header, before a byte of the body is kept. Where redirects
+   * were followed, it is the header of the last response.
+   */
+  private async openForFill(
+    adapter: Adapter,
+    route: Extract<Route, { class: "immutable" }>,
+    release: Release | undefined,
+  ): Promise<Extract<UpstreamOpen, { kind: "ok" }> | FillResult> {
+    const open = async () => {
+      const up = await this.openUpstream(adapter, route.upstream);
+      if (up.kind === "gone") this.negativeStore(adapter, route.key, up.status);
+      return up;
+    };
+    const up = await open();
+    const { policy } = this.opts;
+    const subject = route.subject;
+    if (up.kind !== "ok" || !release || !subject || !policy.needsReleaseTime(adapter.name, subject, release)) return up;
+
+    const stored = parseHttpDate(up.res.headers.get("last-modified"));
+    if (stored !== null) {
+      const refusal = policy.checkAge(adapter.name, subject, release, stored);
+      if (refusal === null) return up;
+      await up.res.body?.cancel().catch(() => {});
+      return { kind: "refused", reason: refusal };
+    }
+
+    // The response does not say when the object was stored: ask the metadata.
+    // The response is given up first. Its body must not pile up in memory
+    // while a large metadata document is fetched.
+    await up.res.body?.cancel().catch(() => {});
+    let published: number | null = null;
+    if (route.releaseTime) {
+      let t: ReleaseTime;
+      try {
+        t = await route.releaseTime(this.verifyContext(adapter), release.version);
+      } catch (e) {
+        // As for the digest: no capacity to fetch the metadata is an overload.
+        if (e instanceof OverloadedError) return { kind: "busy" };
+        throw e;
+      }
+      if (!t.ok) return { kind: "error", reason: `release time unavailable: ${t.reason}` };
+      published = parseReleaseTime(t.publishedAt);
+    }
+    const refusal = policy.checkAge(adapter.name, subject, release, published);
+    if (refusal !== null) return { kind: "refused", reason: refusal };
+    return open();
   }
 
   /**

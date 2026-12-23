@@ -30,6 +30,35 @@ export interface CachedResponse {
   fetchedAt: number;
 }
 
+/**
+ * Who a route is about: a package and, when the request names one, a version.
+ * The policy layer (deny list, private names, minimum release age) decides on
+ * this, so it is built from the same validated components as the key and never
+ * from raw client input.
+ */
+export interface Subject {
+  /** npm package name, unescaped Go module path, or GitHub "owner/repo" in lowercase. */
+  name: string;
+  /** npm version or dist-tag, unescaped Go version, or GitHub release tag. */
+  version?: string;
+}
+
+/** What the upstream metadata says about the version an object belongs to. */
+export interface Release {
+  /** The version whose metadata entry matched the request. It comes from upstream, not from the request. */
+  version: string;
+}
+
+/** The publish time of a version as the upstream metadata gives it, unchecked; undefined if it gives none. */
+export type ReleaseTime = { ok: true; publishedAt: unknown } | { ok: false; reason: string };
+
+/**
+ * Looks up the publish time of a version in the upstream metadata. The engine
+ * asks only when it needs the time and the object's own response did not give
+ * one (no usable Last-Modified).
+ */
+export type ReleaseTimeResolver = (ctx: VerifyContext, version: string) => Promise<ReleaseTime>;
+
 /** Hooks an ingest-digest resolver may use (e.g. to look up package metadata). */
 export interface VerifyContext {
   /**
@@ -51,7 +80,13 @@ export type DigestAlgorithm = "sha512" | "sha384" | "sha256" | "sha1";
  * object is accepted if its digest equals any of them (SRI may list several).
  */
 export type ExpectedDigest =
-  | { ok: true; algorithm: DigestAlgorithm; digests: string[] }
+  | {
+      ok: true;
+      algorithm: DigestAlgorithm;
+      digests: string[];
+      /** The version the digest belongs to, for the fill-time policy checks. */
+      release?: Release;
+    }
   | { ok: false; reason: string };
 
 /**
@@ -71,15 +106,33 @@ export type Route =
       contentType: string;
       /** Optional ingest verification; routes without it are stored unverified. */
       expectedDigest?: DigestResolver;
+      /** Who the route is about. A route without a subject is outside every policy. */
+      subject?: Subject;
+      /** Where the publish time of the object's version can be looked up, if anywhere. */
+      releaseTime?: ReleaseTimeResolver;
     }
   | {
       class: "mutable";
       /** In-memory cache key, including any normalized variant. */
       key: string;
       upstream: UpstreamRequest;
+      subject?: Subject;
     }
-  | { class: "passthrough"; upstream: UpstreamRequest }
+  | { class: "passthrough"; upstream: UpstreamRequest; subject?: Subject }
   | { class: "deny"; status: 404 | 405; reason: string };
+
+/**
+ * How policy rules spell the names and versions of one ecosystem. Each adapter
+ * exports one, built from the patterns its route table uses, so that a rule is
+ * accepted exactly when a request could carry that name or version.
+ */
+export interface RuleGrammar {
+  /** An exact name: npm package, Go module path (unescaped), GitHub "owner/repo". */
+  name(s: string): boolean;
+  /** The `<prefix>` of a `<prefix>/*` rule. */
+  prefix(s: string): boolean;
+  version(s: string): boolean;
+}
 
 export interface Adapter {
   /** Ecosystem name; also the URL prefix ("/<name>/...") and metrics label. */

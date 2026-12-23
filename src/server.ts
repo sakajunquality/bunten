@@ -1,6 +1,7 @@
 /**
  * HTTP front: method filtering, health/metrics endpoints, prefix routing to
- * adapters, and request accounting. All caching logic lives in the engine.
+ * adapters, the request-path policy check, and request accounting. All caching
+ * logic lives in the engine.
  */
 
 import { createGithubAdapter } from "./adapters/github.ts";
@@ -10,6 +11,7 @@ import type { Config } from "./config.ts";
 import { Engine } from "./core/engine.ts";
 import { Metrics } from "./core/metrics.ts";
 import { rawPathOf } from "./core/path.ts";
+import { Policy } from "./core/policy.ts";
 import type { Adapter } from "./core/types.ts";
 import type { Storage } from "./storage/types.ts";
 
@@ -17,6 +19,11 @@ export interface App {
   fetch(req: Request): Promise<Response>;
   metrics: Metrics;
   adapters: Adapter[];
+  /**
+   * Call `policy.start()` before serving: it reads the deny object. Until
+   * then, with a deny object configured, policy-covered requests get 503.
+   */
+  policy: Policy;
 }
 
 export interface AppDeps {
@@ -37,9 +44,11 @@ export function createAdapters(config: Config): Adapter[] {
 export function createApp(config: Config, deps: AppDeps): App {
   const metrics = new Metrics();
   const adapters = createAdapters(config);
+  const policy = new Policy(config.policy, { storage: deps.storage, metrics, now: deps.now });
   const engine = new Engine({
     storage: deps.storage,
     metrics,
+    policy,
     mutableTtlMs: config.mutableTtlMs,
     mutableCacheBytes: config.mutableCacheBytes,
     mutableMaxEntryBytes: config.mutableMaxEntryBytes,
@@ -87,6 +96,15 @@ export function createApp(config: Config, deps: AppDeps): App {
       if (route.class === "deny") {
         return { res: plain(route.status, `not found: ${route.reason}`), ecosystem: adapter.name, cls: "deny" };
       }
+      // The policy is asked before anything is done for the route, so a
+      // refusal covers stored objects and conditional requests as well, and
+      // nothing is read from storage or sent upstream for a refused name.
+      const verdict = policy.check(adapter.name, route.subject);
+      if (verdict) {
+        const extra: Record<string, string> = { "cache-control": "no-store" };
+        if (verdict.status === 503) extra["retry-after"] = "1";
+        return { res: plain(verdict.status, verdict.message, extra), ecosystem: adapter.name, cls: route.class };
+      }
       return { res: await engine.handle(adapter, route, req), ecosystem: adapter.name, cls: route.class };
     }
     return { res: plain(404, "not found"), ecosystem: "none", cls: "deny" };
@@ -95,6 +113,7 @@ export function createApp(config: Config, deps: AppDeps): App {
   return {
     metrics,
     adapters,
+    policy,
     async fetch(req) {
       let out: { res: Response; ecosystem: string; cls: string };
       try {
