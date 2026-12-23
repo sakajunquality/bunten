@@ -24,7 +24,7 @@ const server = Bun.serve({
 });
 
 console.log(
-  `[bunten] listening on ${server.url} storage=${storage.kind} spool=${config.spoolDir} serve=${config.serveMode} ` +
+  `[bunten] listening on ${server.url} storage=${storage.kind} spool=${config.spoolDir} serve=${config.serveMode} mutable-store=${config.mutableStore ? "on" : "off"} ` +
     `adapters=${app.adapters.map((a) => `${a.name}->${a.upstream}`).join(",")}`,
 );
 console.log(`[bunten] policy: ${app.policy.describe()}`);

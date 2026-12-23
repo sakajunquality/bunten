@@ -1,11 +1,17 @@
 /**
- * Object storage for immutable artifacts.
+ * Object storage for immutable artifacts, and for shared copies of mutable
+ * bodies.
  *
  * Storage is a dumb, write-once byte store keyed by validated strings such as
  * "npm/tarballs/@scope/name/name-1.0.0.tgz". It stores no per-object metadata:
  * content types are derived from the route, and ETags from the key (the bytes
- * under a key never change).
+ * under a key never change). A mutable body fits in because its key names one
+ * version of the document (see `mutableStoreKey` in the engine).
  */
+
+/** The first segment of every storage key of a shared mutable body. */
+export const MUTABLE_STORE_PREFIX = "mutable";
+
 export interface StoredObject {
   /** Streamable body. Never an S3File (Bun turns `new Response(S3File)` into a redirect). */
   body: Blob | ReadableStream<Uint8Array>;

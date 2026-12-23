@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRepo } from "./adapters/github.ts";
 import { parseRule, type PolicyConfig, type PolicyMode, type Rule } from "./core/policy.ts";
-import { assertSafeKey } from "./storage/types.ts";
+import { assertSafeKey, MUTABLE_STORE_PREFIX } from "./storage/types.ts";
 
 export interface AdapterConfig {
   enabled: boolean;
@@ -55,6 +55,8 @@ export interface Config {
   mutableFetchQueue: number;
   /** Memory budget for all mutable bodies being fetched at one time. */
   mutableFetchBudgetBytes: number;
+  /** Also keep mutable bodies in object storage, shared by every process that uses it. */
+  mutableStore: boolean;
   /** Largest immutable upstream body accepted (streamed to the spool dir, not memory). */
   maxObjectBytes: number;
   /** Concurrent immutable fills (upstream downloads), and how many may wait for a slot. */
@@ -200,8 +202,9 @@ function minReleaseAge(s: string): number {
 
 /**
  * Check the storage key of the deny object. Its first segment must not be an
- * adapter's name: every key bunten writes for a client request starts with
- * one, so no request can make bunten write the object the policy is read from.
+ * adapter's name, nor the prefix of shared mutable bodies: every key bunten
+ * writes for a client request starts with one of them, so no request can make
+ * bunten write the object the policy is read from.
  */
 function denyObjectKey(key: string): string {
   try {
@@ -210,10 +213,29 @@ function denyObjectKey(key: string): string {
     throw new Error(`BUNTEN_DENY_OBJECT: ${JSON.stringify(key)} is not a safe storage key (use e.g. policy/deny.txt)`);
   }
   const first = key.split("/")[0]!;
-  if (ADAPTER_NAMES.includes(first.toLowerCase())) {
+  if (ADAPTER_NAMES.includes(first.toLowerCase()) || first.toLowerCase() === MUTABLE_STORE_PREFIX) {
     throw new Error(`BUNTEN_DENY_OBJECT: the key must not be under ${first}/, where cached objects are written (use e.g. policy/deny.txt)`);
   }
   return key;
+}
+
+/**
+ * Whether mutable bodies are also kept in object storage. `auto` turns it on
+ * for the backends that several processes share (`s3`, `gcs`). With `fs` or
+ * `memory` a second process would not see the copies, and every first request
+ * for a document would cost an extra HEAD upstream for nothing.
+ */
+function mutableStore(value: string, storageKind: string): boolean {
+  switch (value) {
+    case "auto":
+      return storageKind === "s3" || storageKind === "gcs";
+    case "on":
+      return true;
+    case "off":
+      return false;
+    default:
+      throw new Error(`BUNTEN_MUTABLE_STORE must be auto, on or off (got ${value})`);
+  }
 }
 
 const DEFAULT_PORT = 8080;
@@ -351,6 +373,7 @@ export function loadConfig(env: Env = process.env): Config {
     mutableMaxFetchBytes,
     // Twice: a body without a usable Content-Length is held as chunks and as the joined copy.
     mutableFetchBudgetBytes: budget("BUNTEN_MUTABLE_FETCH_BUDGET_BYTES", "512MiB", 2 * mutableMaxFetchBytes, "twice BUNTEN_MUTABLE_MAX_FETCH_BYTES"),
+    mutableStore: mutableStore(get("BUNTEN_MUTABLE_STORE", "auto"), storageKind),
     maxConcurrentMutableFetches: positiveInt("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", get("BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES", "16"), 1),
     mutableFetchQueue: positiveInt("BUNTEN_MUTABLE_FETCH_QUEUE", get("BUNTEN_MUTABLE_FETCH_QUEUE", "1024"), 0),
     maxObjectBytes,
