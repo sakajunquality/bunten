@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What bunten is
 
-bunten is a stateless, read-only, pull-through cache for package registries (npm and Go modules) and, when enabled, GitHub release assets of allowlisted repositories, written in TypeScript for Bun. It is meant to run inside a CI cluster so runners stop re-downloading the same packages through a NAT gateway. It has no runtime dependencies; `typescript` and `@types/bun` are the only dev dependencies.
+bunten is a stateless, read-only, pull-through cache for package registries (npm and Go modules) and, when enabled, GitHub release assets of allowlisted repositories, written in TypeScript for Bun. It is meant to run inside a CI cluster so runners stop re-downloading the same packages through a NAT gateway. A policy layer lets the operator refuse packages: a deny list, a minimum release age for npm, and private names. It has no runtime dependencies; `typescript` and `@types/bun` are the only dev dependencies.
 
 Clients are CI runners that execute untrusted pull-request code, so treat every request as adversarial. `SECURITY.md` states the trust boundaries.
 
@@ -26,9 +26,10 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 
 ## Architecture
 
-- `src/main.ts` starts `Bun.serve`; `src/server.ts` filters methods, serves `/healthz` and `/metrics`, and routes by path prefix (`/npm/`, `/go/`, `/github/`) to an adapter. `src/config.ts` reads `BUNTEN_*` environment variables.
-- `src/adapters/{npm,go,github}.ts` each export an adapter: a fixed upstream and a `classify(path, headers)` function that maps a request to a route. A path that matches no pattern is denied. The `github` adapter is off by default and serves only the repositories in `BUNTEN_GITHUB_REPOS`.
+- `src/main.ts` reads the deny object (`app.policy.start()`) and then starts `Bun.serve`; `src/server.ts` filters methods, serves `/healthz` and `/metrics`, routes by path prefix (`/npm/`, `/go/`, `/github/`) to an adapter, and asks the policy before it hands a route to the engine. `src/config.ts` reads `BUNTEN_*` environment variables.
+- `src/adapters/{npm,go,github}.ts` each export an adapter: a fixed upstream and a `classify(path, headers)` function that maps a request to a route. A path that matches no pattern is denied. The `github` adapter is off by default and serves only the repositories in `BUNTEN_GITHUB_REPOS`. A route about a package carries a `subject` (name and, where the path shows one, version). Each adapter also exports a `RuleGrammar`: what a policy rule for that ecosystem may name.
 - `src/core/engine.ts` turns a route into a response. `src/core/` also holds singleflight, the semaphores, the byte budgets, the byte-bounded LRU, spool-directory handling, metrics and path validation.
+- `src/core/policy.ts` holds the rule parser, the rule matcher (`RuleSet`, hash lookups by canonical rule text), the reloading `DenyList` and `Policy`. `Policy.check` is the request-path check (deny, then private), called by the server. The engine asks the rest through `FillPolicy`: `needsVersion`/`checkVersion`/`versionUnknown` before an immutable object is looked up (a version rule, checked on the metadata's version), `recheck` after a fill, and `needsReleaseTime`/`checkAge`/`ageUnavailable` when the upstream response of a fill has arrived (minimum release age).
 - `src/storage/{memory,fs,s3,gcs}.ts` implement one `Storage` interface (`get`, `putIfAbsent`, optional `presignGet` and `checkCredentials`).
 - `src/credentials/{aws,gcp}.ts` obtain short-lived storage credentials without an SDK (IRSA, EKS Pod Identity, IMDSv2; Google ADC including Workload Identity Federation and the metadata server). `refresh.ts` caches and renews them. Tests replace `fetch`, the clock and file reads through `CredentialDeps`; they never contact a real credential service.
 
@@ -39,6 +40,18 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - `passthrough`: relayed uncached (no route uses it yet).
 - `deny`: everything else.
 
+### Policy
+
+- Rules are `<ecosystem>:<name>`, `<ecosystem>:<name>@<version>` or `<ecosystem>:<prefix>/*`. Names are compared in lowercase in every ecosystem (Go names in their unescaped form), npm and Go versions too; GitHub tags as written.
+- Deny list: `BUNTEN_DENY` plus the text object `BUNTEN_DENY_OBJECT`, read through `Storage.get` at startup and on a timer. A covered request gets 403 before storage or upstream is touched. A failed reload keeps the last list. The object is parsed line by line into a new `RuleSet` (at most 500,000 rules), in batches that yield to the event loop, and replaces the old set only when complete.
+- The deny list is looked at up to three times for a request, and a decision is counted and logged once per request (`Policy` remembers the `Request`):
+  1. `Policy.check` in the server, on the name and the version the path shows.
+  2. For a route with a digest resolver (npm tarballs), if `RuleSet.hasVersionRules` says the package has a version rule: `Engine.handleImmutable` resolves the digest first, which names the version, and checks the rule on it before storage is read. The resolved digest is passed on to the fill. Unknown version: 502/503 in enforce mode.
+  3. `Policy.recheck` when the object has come back from storage, last thing before it is served: on a hit, and after a fill for every request that waited, with the version the metadata named.
+- Private names (`BUNTEN_PRIVATE`): 404 before anything else, so that `GOPROXY=<bunten>,direct` falls through. Deny wins over private.
+- Minimum release age (`BUNTEN_MIN_RELEASE_AGE`, npm only): checked only when a tarball is filled, in `Engine.openForFill`. The age comes from the `Last-Modified` header of the upstream tarball response, read before a byte of the body is kept. If the header is missing or not an HTTP date, the response is dropped and the route's `releaseTime` resolver reads `time[<version>]` from the full metadata document; then the tarball is asked for again, and a usable `Last-Modified` on that second response has to pass too (`Policy.oldEnough` keeps audit mode from counting twice). The digest always comes from the abbreviated document. The exclusions are asked first. The version is the one the digest resolver matched (`ExpectedDigest.release`).
+- `audit` mode (deny, minimum age) logs and counts and never refuses, also where enforce mode fails closed with 502/503.
+
 ### Invariants that shape changes
 
 - The upstream host comes from configuration, never from the request. No client header is forwarded upstream.
@@ -47,6 +60,12 @@ Tests use a fake upstream (`fakeUpstream` in `test/helpers.ts`, a `Bun.serve` on
 - Upstream bytes are stored and served unchanged; metadata is not rewritten. A gzip mutable body is decoded once when it arrives, to see that it is whole and that its decoded size is within the fetch cap; after that it is decoded only as a stream for a client that does not accept gzip (a bounded number at a time, with the weak form of the ETag), and into memory, counted against the mutable fetch budget until the reader releases it, when a resolver has to read it. The client's `Accept-Encoding` is never forwarded and never part of a cache key.
 - An immutable object is never overwritten, and a miss is always served from storage, not from the bytes this process fetched. Do not serve from the spool file.
 - Only `GET` and `HEAD` are accepted.
+- The request-path policy check runs before anything else is done for a route: no storage read, no upstream request, no cache lookup. For a private name nothing is sent upstream, read, written or cached. No immutable object is read from storage before every deny check that can be made for it has passed; the one upstream request that may come first is the metadata lookup for a version rule.
+- The policy sees only validated input: subjects that the adapters build from the same validated components as the key, the version key of upstream metadata only if it passes the adapter's version pattern, and rules that passed the adapter's `RuleGrammar`. An invalid rule is an error, never skipped. Only such validated text goes into policy log lines and response bodies.
+- The policy fails closed in enforce mode: an unknown publish time is too young, a version that the metadata cannot tell is refused when the package has version rules, a failed or partial reload changes nothing, a deny object that vanished keeps the last list, and a configured deny object that was never read means 503.
+- Memory for the deny list is bounded by a byte cap on the object and a cap on the number of rules, and no second read of the object is started while one is still open.
+- The deny object's key must not start with an adapter's name, so that no client request can produce it. bunten never writes the object.
+- A policy refusal is not negatively cached, and a refused fill spools and stores nothing. An upstream response is not held open while metadata is fetched for the policy: its body could pile up in memory.
 - Storage credentials never appear in logs or error messages, and reach a client only as a presigned URL in `redirect` serve mode. Requests for credentials refuse redirects. An endpoint that credential material is sent to must be https (or loopback).
 - Memory per immutable fill stays bounded regardless of object size, and all spool files together stay within a disk budget. Mutable fetches are held in memory and bounded by a size cap, a concurrency limit and a shared byte budget. A budget is reserved before bytes are written or kept, and given back when they are gone.
 

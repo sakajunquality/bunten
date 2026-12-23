@@ -13,17 +13,28 @@
  * followed here one hop at a time, and only to the upstream's own host or a
  * listed host. Other adapters follow whatever redirect their upstream sends.
  *
+ * Before an immutable object is looked up, a deny rule for a version of its
+ * package is checked on the version the upstream metadata gives the object
+ * (the digest resolver names it), whatever the file name says. Only packages
+ * that have such rules pay for the lookup.
+ *
  * How an immutable miss works (memory per fill is O(chunk), not O(object)):
  *  1. singleflight per key (followers wait for the leader, using no slot);
  *  2. the leader takes a slot of the global fill semaphore (bounded queue,
  *     503 when full);
- *  3. the expected digest, if the route has one, is resolved BEFORE downloading;
+ *  3. the expected digest, if the route has one, is resolved BEFORE downloading
+ *     (unless the deny check above has resolved it); the metadata that gives
+ *     the digest also names the version. A minimum release age is checked
+ *     when the upstream response arrives, on its Last-Modified header, before
+ *     a byte of the body is kept;
  *  4. the upstream body is streamed to a spool file while being hashed, capped
  *     at maxObjectBytes, and all spool files together at spoolMaxBytes;
  *  5. on digest match the spool file is put-if-absent into storage, and the
  *     spool file is always deleted;
- *  6. every waiter then serves the object by reading it back from storage, so
- *     the loser of a cross-pod put race serves the winner's bytes.
+ *  6. every waiter is then looked at by the deny list once more (a rule may
+ *     have arrived during the fill) and serves the object by reading it back
+ *     from storage, so the loser of a cross-pod put race serves the winner's
+ *     bytes.
  * The client waits for the full download + verification (no progressive serving).
  *
  * A client that disconnects while its request waits for a slot does not start
@@ -54,6 +65,7 @@ import type { Storage, StoredObject } from "../storage/types.ts";
 import { BudgetExceededError, ByteBudget, type Reservation } from "./budget.ts";
 import { ByteLRU } from "./lru.ts";
 import type { CacheResult, Metrics } from "./metrics.ts";
+import { type FillPolicy, parseHttpDate, parseReleaseTime } from "./policy.ts";
 import { QueueFullError, Semaphore } from "./semaphore.ts";
 import { SingleFlight } from "./singleflight.ts";
 import { ensureSpoolDir } from "./spool.ts";
@@ -61,8 +73,11 @@ import type {
   Adapter,
   CachedResponse,
   DigestAlgorithm,
+  DigestResolver,
   ExpectedDigest,
   MutableDocument,
+  Release,
+  ReleaseTime,
   Route,
   UpstreamRequest,
   VerifyContext,
@@ -72,6 +87,8 @@ import pkg from "../../package.json" with { type: "json" };
 export interface EngineOptions {
   storage: Storage;
   metrics: Metrics;
+  /** Asked during a fill, once the metadata has named the version. The request-path checks are the server's. */
+  policy: FillPolicy;
   mutableTtlMs: number;
   mutableCacheBytes: number;
   mutableMaxEntryBytes: number;
@@ -111,8 +128,13 @@ type MutableResult =
   | { kind: "error"; reason: string }
   | { kind: "busy" };
 
+type Resolved = Extract<ExpectedDigest, { ok: true }>;
+
 type FillResult =
-  | { kind: "stored" }
+  /** `release`: the version the fill's metadata gave the object, if it named one. */
+  | { kind: "stored"; release?: Release }
+  /** The policy refused the fill. Nothing was spooled or stored, and nothing is remembered. */
+  | { kind: "refused"; reason: string }
   | { kind: "gone"; status: number }
   | { kind: "error"; reason: string }
   | { kind: "busy" };
@@ -197,9 +219,40 @@ export class Engine {
       "cache-control": "public, max-age=31536000, immutable",
     };
 
+    // A deny rule for a version is checked on the version the metadata gives
+    // the object, whatever its file name says, and before the object is
+    // looked up: a stored object is refused like any other. Only a package
+    // that has version rules pays for this.
+    const { policy } = this.opts;
+    const subject = route.subject;
+    let resolved: Resolved | undefined;
+    if (subject && route.expectedDigest && policy.needsVersion(adapter.name, subject, req)) {
+      const d = await this.resolveDigest(adapter, route.expectedDigest);
+      if (d !== "busy" && d.ok && d.release) {
+        const refusal = policy.checkVersion(adapter.name, subject, d.release, req);
+        if (refusal !== null) return policyResponse(403, refusal);
+        resolved = d;
+      } else {
+        const reason = d === "busy" ? "no capacity to fetch the metadata" : d.ok ? "the metadata names no version" : d.reason;
+        const refusal = policy.versionUnknown(adapter.name, subject, reason, req);
+        if (refusal !== null) {
+          if (d !== "busy") return policyResponse(502, `bad gateway: ${refusal}`);
+          if (!req.signal.aborted) this.opts.metrics.overloadRejections.inc(labels);
+          return busyResponse();
+        }
+      }
+    }
+
     const stored = await this.opts.storage.get(route.key);
     if (stored) {
+      // The lookup found the object, whatever the policy says next.
       this.count(labels, "hit");
+      // A rule may have arrived while storage was read.
+      const late = subject ? policy.recheck(adapter.name, subject, resolved?.release, req) : null;
+      if (late !== null) {
+        cancelBody(stored.body);
+        return policyResponse(403, late);
+      }
       return this.serveStored(req, route.key, stored, etag, headers, labels, "HIT");
     }
 
@@ -212,15 +265,26 @@ export class Engine {
     this.count(labels, "miss");
     // Singleflight sits outside the semaphore: followers of the same key wait
     // for the leader without consuming a fill slot.
-    const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, abandoned), req.signal);
+    const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, abandoned, resolved), req.signal);
     switch (r.kind) {
       case "stored": {
         // Always serve what storage holds: if another pod won the put race,
         // that is the winner's object, not our download.
         const obj = await this.opts.storage.get(route.key);
+        // A rule may have arrived while the fill was queued or running, or
+        // while the object was read back. Each request that waited is looked
+        // at again, last thing before it gets the object. The object stays
+        // stored; it is refused at request time from now on.
+        const refusal = subject ? policy.recheck(adapter.name, subject, r.release, req) : null;
+        if (refusal !== null) {
+          if (obj) cancelBody(obj.body);
+          return policyResponse(403, refusal);
+        }
         if (!obj) return textResponse(502, "bad gateway: object missing from storage after store", "MISS");
         return this.serveStored(req, route.key, obj, etag, headers, labels, "MISS");
       }
+      case "refused":
+        return textResponse(403, r.reason, "MISS");
       case "gone":
         return textResponse(r.status, "not found upstream", "MISS");
       case "error":
@@ -237,6 +301,7 @@ export class Engine {
     adapter: Adapter,
     route: Extract<Route, { class: "immutable" }>,
     abandoned: () => boolean,
+    resolved: Resolved | undefined,
   ): Promise<FillResult> {
     let release: () => void;
     try {
@@ -250,37 +315,46 @@ export class Engine {
       // slot: do not download for nobody. (A client that joins in this instant
       // gets the 503 and retries.)
       if (abandoned()) return { kind: "busy" };
-      return await this.fillImmutable(adapter, route);
+      return await this.fillImmutable(adapter, route, resolved);
     } finally {
       release();
     }
   }
 
-  private async fillImmutable(adapter: Adapter, route: Extract<Route, { class: "immutable" }>): Promise<FillResult> {
+  /**
+   * The expected digest of a route, with the version the metadata gives the
+   * object. "busy": the metadata could not be fetched for lack of capacity,
+   * which is an overload (503, retry), not a failed verification.
+   */
+  private async resolveDigest(adapter: Adapter, resolver: DigestResolver): Promise<ExpectedDigest | "busy"> {
+    try {
+      return await resolver(this.verifyContext(adapter));
+    } catch (e) {
+      if (e instanceof OverloadedError) return "busy";
+      throw e;
+    }
+  }
+
+  /** `resolved`: the expected digest, if the caller has looked it up already for the deny list. */
+  private async fillImmutable(
+    adapter: Adapter,
+    route: Extract<Route, { class: "immutable" }>,
+    resolved: Resolved | undefined,
+  ): Promise<FillResult> {
     // Resolve the expected digest before downloading anything (fail early).
-    let expected: Extract<ExpectedDigest, { ok: true }> | null = null;
+    let expected: Resolved | null = null;
     if (route.expectedDigest) {
-      let d: ExpectedDigest;
-      try {
-        d = await route.expectedDigest(this.verifyContext(adapter));
-      } catch (e) {
-        // The metadata could not be fetched for lack of capacity: that is an
-        // overload (503, retry), not a failed verification.
-        if (e instanceof OverloadedError) return { kind: "busy" };
-        throw e;
-      }
+      const d = resolved ?? (await this.resolveDigest(adapter, route.expectedDigest));
+      if (d === "busy") return { kind: "busy" };
       if (!d.ok) return this.verificationFailed(adapter, route.key, d.reason);
       expected = d;
     }
+    // The version the metadata gives this object. The minimum release age and
+    // the look at the deny list after the fill are about this version.
+    const release = expected?.release;
 
-    const up = await this.openUpstream(adapter, route.upstream);
-    if (up.kind === "gone") {
-      this.negativeStore(adapter, route.key, up.status);
-      return up;
-    }
-    if (up.kind === "error") return up;
-    // No validator is sent for an immutable object, so a 304 is not accepted.
-    if (up.kind === "unchanged") return { kind: "error", reason: "upstream answered 304 to an unconditional request" };
+    const up = await this.openForFill(adapter, route, release);
+    if (up.kind !== "ok") return up;
 
     const spoolPath = join(this.opts.spoolDir, `${randomUUID()}.part`);
     // Held until the spool file is deleted.
@@ -307,7 +381,7 @@ export class Engine {
         console.error(`[bunten] storage write failed for ${route.key}:`, e);
         return { kind: "error", reason: "storage write failed" };
       }
-      return { kind: "stored" };
+      return { kind: "stored", release };
     } finally {
       // The bytes stay reserved if a file that was created could not be
       // deleted: they are still on disk.
@@ -320,6 +394,79 @@ export class Engine {
       if (deleted) hold.release();
       else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
+  }
+
+  /**
+   * Open the upstream object for a fill, or say why the fill ends here. This
+   * is where a minimum release age is checked: on the response's
+   * Last-Modified header, before a byte of the body is kept. Where redirects
+   * were followed, it is the header of the last response.
+   */
+  private async openForFill(
+    adapter: Adapter,
+    route: Extract<Route, { class: "immutable" }>,
+    release: Release | undefined,
+  ): Promise<Extract<UpstreamOpen, { kind: "ok" }> | FillResult> {
+    const open = async (): Promise<Extract<UpstreamOpen, { kind: "ok" | "gone" | "error" }>> => {
+      const up = await this.openUpstream(adapter, route.upstream);
+      if (up.kind === "gone") this.negativeStore(adapter, route.key, up.status);
+      // No validator is sent for an immutable object, so a 304 is not accepted.
+      if (up.kind === "unchanged") return { kind: "error", reason: "upstream answered 304 to an unconditional request" };
+      return up;
+    };
+    const up = await open();
+    const { policy } = this.opts;
+    const subject = route.subject;
+    if (up.kind !== "ok" || !release || !subject || !policy.needsReleaseTime(adapter.name, subject, release)) return up;
+
+    const stored = parseHttpDate(up.res.headers.get("last-modified"));
+    if (stored !== null) {
+      const refusal = policy.checkAge(adapter.name, subject, release, stored);
+      if (refusal === null) return up;
+      await up.res.body?.cancel().catch(() => {});
+      return { kind: "refused", reason: refusal };
+    }
+
+    // The response does not say when the object was stored: ask the metadata.
+    // The response is given up first. Its body must not pile up in memory
+    // while a large metadata document is fetched.
+    await up.res.body?.cancel().catch(() => {});
+    let published: number | null = null;
+    if (route.releaseTime) {
+      let t: ReleaseTime;
+      try {
+        t = await route.releaseTime(this.verifyContext(adapter), release.version);
+      } catch (e) {
+        if (!(e instanceof OverloadedError)) throw e;
+        // As for the digest: no capacity to fetch the metadata is an overload.
+        // Audit mode does not refuse for it: the fill goes on.
+        return policy.ageUnavailable(adapter.name, subject, release, "no capacity to fetch the package metadata") ? { kind: "busy" } : open();
+      }
+      if (!t.ok) {
+        return policy.ageUnavailable(adapter.name, subject, release, t.reason)
+          ? { kind: "error", reason: `release time unavailable: ${t.reason}` }
+          : open();
+      }
+      published = parseReleaseTime(t.publishedAt);
+    }
+    // Asked now, at the moment of the decision below: by the time the second
+    // response is here, a time at the very limit may have crossed it.
+    const passed = policy.oldEnough(published);
+    const refusal = policy.checkAge(adapter.name, subject, release, published);
+    if (refusal !== null) return { kind: "refused", reason: refusal };
+    const again = await open();
+    // The response that is kept may say when the object was stored after all
+    // (another server answered, or the file was replaced in between). The
+    // header is the first source, so it decides here too. It is asked only
+    // when the metadata's time passed: otherwise that decision is made, and
+    // in audit mode counted, already.
+    if (again.kind !== "ok" || !passed) return again;
+    const storedNow = parseHttpDate(again.res.headers.get("last-modified"));
+    if (storedNow === null) return again;
+    const late = policy.checkAge(adapter.name, subject, release, storedNow);
+    if (late === null) return again;
+    await again.res.body?.cancel().catch(() => {});
+    return { kind: "refused", reason: late };
   }
 
   /**
@@ -623,31 +770,44 @@ export class Engine {
         // asked for and not made: the copy that comes back is the one the
         // caller already found wanting.
         if (r.kind === "busy" || (forceRefresh && r.kind === "stale" && r.refused)) throw new OverloadedError();
-        return "entry" in r ? this.decoded(key, r.entry) : null;
+        return "entry" in r ? this.document(key, r.entry) : null;
       },
     };
   }
 
   /**
-   * The decoded body of a mutable copy, for a resolver that has to read it.
-   * A gzip copy is decoded into a buffer of its known decoded size, which is
-   * taken from the mutable fetch budget until the resolver releases the
-   * document: no room for it is "no capacity". What the resolver makes of the
-   * bytes (a string, parsed objects) is not counted.
+   * A mutable copy as a resolver reads it. Nothing is decoded until the
+   * resolver asks for the body. A gzip copy is then decoded into a buffer of
+   * its known decoded size, which is taken from the mutable fetch budget until
+   * the resolver releases the document: no room for it is "no capacity". What
+   * the resolver makes of the bytes (a string, parsed objects) is not counted.
    */
-  private async decoded(key: string, entry: CachedResponse): Promise<MutableDocument | null> {
-    if (entry.encoding !== "gzip" || entry.decodedSize === undefined) return { body: entry.body, release: () => {} };
-    const hold = this.mutableBudget.open();
-    if (!hold.grow(entry.decodedSize)) throw new OverloadedError();
-    try {
-      const body = await gunzipInto(entry.body, entry.decodedSize);
-      return { body, release: () => hold.release() };
-    } catch (e) {
-      // The body decoded when it was fetched, so this is not expected.
-      hold.release();
-      console.error(`[bunten] cannot decode ${key}: ${errMsg(e)}`);
-      return null;
-    }
+  private document(key: string, entry: CachedResponse): MutableDocument {
+    const size = entry.decodedSize;
+    let hold: Reservation | null = null;
+    const release = () => {
+      hold?.release();
+      hold = null;
+    };
+    return {
+      copy: entry,
+      read: async () => {
+        if (entry.encoding !== "gzip" || size === undefined) return entry.body;
+        release();
+        const mine = this.mutableBudget.open();
+        if (!mine.grow(size)) throw new OverloadedError();
+        hold = mine;
+        try {
+          return await gunzipInto(entry.body, size);
+        } catch (e) {
+          // The body decoded when it was fetched, so this is not expected.
+          release();
+          console.error(`[bunten] cannot decode ${key}: ${errMsg(e)}`);
+          return null;
+        }
+      },
+      release,
+    };
   }
 
   /**
@@ -911,6 +1071,11 @@ function textResponse(status: number, msg: string, cache: string): Response {
     status,
     headers: { "content-type": "text/plain; charset=utf-8", "x-bunten-cache": cache, "cache-control": "no-store" },
   });
+}
+
+/** An answer of the policy, given in place of an object. It says nothing about the cache. */
+function policyResponse(status: number, msg: string): Response {
+  return new Response(`${msg}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 }
 
 function busyResponse(): Response {

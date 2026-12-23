@@ -16,6 +16,10 @@ Supported ecosystems:
 `/github/` is off by default and serves release assets only for the
 repositories you list. See [GitHub Releases](#github-releases).
 
+It can also refuse packages: a deny list that covers objects already cached, a
+minimum release age for npm versions, and private names that are never looked
+up upstream. See [Policy](#policy).
+
 It runs on Bun with TypeScript and has no runtime dependencies.
 
 > Status: early skeleton. See [Not implemented yet](#not-implemented-yet).
@@ -71,6 +75,12 @@ Other behaviour:
   maintainer can replace an asset under the same name; bunten keeps serving
   the copy it stored first. Verify the download in the client when the project
   publishes checksums or signatures.
+- **The policy is asked first.** Before bunten reads storage or contacts
+  upstream for a request, it checks the package name and version against the
+  deny list and the private names. For an npm tarball of a package that has
+  deny rules for versions, it first asks the registry metadata which version
+  the file belongs to. After a fill, the deny list is looked at once more
+  before the object is served. See [Policy](#policy).
 
 ### How an immutable miss works
 
@@ -82,8 +92,13 @@ Other behaviour:
    for the key has disconnected by the time a slot is free, nothing is
    downloaded. A download that has started is always finished and stored.
 3. **Expected digest.** For npm tarballs, the digest is resolved from metadata
-   before anything is downloaded.
-4. **Spool to disk.** The upstream body is streamed to a temp file in
+   before anything is downloaded. The same metadata entry names the version
+   the tarball belongs to.
+4. **Minimum release age.** If one is set, it is checked when the upstream
+   response for an npm tarball arrives, on its `Last-Modified` header. A
+   version that is too young ends the fill with `403`. The body is not read
+   and nothing is stored.
+5. **Spool to disk.** The upstream body is streamed to a temp file in
    `BUNTEN_SPOOL_DIR` and hashed on the way. Memory use per fill is one chunk.
    A body over `BUNTEN_MAX_OBJECT_BYTES` is aborted. All spool files together
    stay within `BUNTEN_SPOOL_MAX_BYTES`; a fill that does not fit answers `503`
@@ -93,7 +108,9 @@ Other behaviour:
    fails, the client gets 502; bunten never serves from the spool.
 6. **Serve from storage.** Every waiting request reads the object back from
    storage. If another pod won the put race, they get the winner's bytes. If
-   the object is gone on read-back, the client gets 502.
+   the object is gone on read-back, the client gets 502. Before that, each
+   waiting request is checked against the deny list once more: a rule that
+   arrived during the fill answers `403`, and the object stays stored.
 
 The client waits for the full download and check before the first byte
 arrives. The spool files of a running bunten use at most
@@ -308,7 +325,7 @@ docker run -p 8080:8080 -v bunten-data:/home/nonroot ghcr.io/sakajunquality/bunt
 ```
 
 **Endpoints:** `/healthz` returns `ok`. `/metrics` serves Prometheus text with
-these counters:
+these counters and gauges:
 
 - `bunten_requests_total{ecosystem,class,status}`
 - `bunten_cache_results_total{ecosystem,class,result=hit|miss|revalidated|stale|negative}`:
@@ -319,6 +336,18 @@ these counters:
 - `bunten_storage_errors_total{ecosystem}`
 - `bunten_overload_rejections_total{ecosystem,class}`: requests answered 503
   because a fetch queue or a byte budget was full
+- `bunten_policy_decisions_total{ecosystem,policy=deny|min_release_age|private,mode=enforce|audit}`:
+  refusals (`enforce`) and would-be refusals (`audit`). A decision of the deny
+  list or the private names is counted once per request. A decision of the
+  minimum release age is counted once per fill, however many requests wait
+  for it
+- `bunten_deny_reload_failures_total`: reloads of the deny object that failed
+- `bunten_deny_rules{source=config|object}` (gauge): deny rules in force
+- `bunten_deny_last_load_timestamp_seconds` (gauge): when the deny object was
+  last read successfully. Absent when no deny object is configured
+
+A policy refusal is counted in `bunten_requests_total` under the class of the
+route that was asked for, with status 403 or 404.
 
 ### GitHub Releases
 
@@ -370,6 +399,382 @@ URL must name the exact release and platform.
 - **Large assets.** The whole download must finish within
   `BUNTEN_UPSTREAM_TIMEOUT` and fit in `BUNTEN_MAX_OBJECT_BYTES`.
 
+## Policy
+
+The policy lets an operator stop a package that upstream still serves, or that
+bunten has already cached. It has three parts. Each is off until it is
+configured.
+
+| Part | What it stops | Answer |
+| ---- | ------------- | ------ |
+| [Deny list](#deny-list) | A package, or one version of it. This includes objects already in storage | `403` |
+| [Minimum release age](#minimum-release-age) (npm only) | A version that was published less than a set time ago | `403` |
+| [Private names](#private-names) | Names that must never be looked up on a public registry | `404` |
+
+Every decision is made on the package name and version that the adapter has
+validated, never on the raw request.
+
+### Rules
+
+One rule is `<ecosystem>:<name>` or `<ecosystem>:<name>@<version>`. The
+ecosystem is `npm`, `go` or `github`.
+
+| Rule | Covers |
+| ---- | ------ |
+| `npm:left-pad` | Every route of the package: metadata, version documents, tarballs, attestations |
+| `npm:left-pad@1.3.0` | That version: its tarball, its version document and its attestation |
+| `npm:@acme/tool@1.2.3` | The same for a scoped package. The first `@` is part of the name |
+| `npm:@acme/*` | Every package in the scope `@acme` |
+| `go:github.com/pkg/errors` | Every route of the module, `@v/list` and `@latest` included |
+| `go:github.com/pkg/errors@v0.9.1` | `v0.9.1.info`, `v0.9.1.mod` and `v0.9.1.zip` |
+| `go:corp.example.com/*` | Every module path that starts with `corp.example.com/` |
+| `github:oven-sh/bun@bun-v1.5.0` | The assets of that release |
+| `github:oven-sh/*` | Every repository of that owner |
+
+- **Names.** A name is exact, or a prefix written `<prefix>/*`. A prefix rule
+  covers every name that starts with `<prefix>/`. So `npm:@acme/*` does not
+  cover `@acme-evil/x`, and `go:corp.example.com/*` does not cover
+  `corp.example.com.evil/x`. It does not cover a module named
+  `corp.example.com` itself either; add `go:corp.example.com` for that. A
+  prefix rule cannot have a version. For npm the only prefix is a scope.
+- **Versions.** A version is one exact version. There are no ranges. For npm
+  it is a full version such as `1.2.3` or `1.2.3-rc.1`. For Go it is a
+  canonical version as the `go` command writes it, such as `v1.2.3`,
+  `v2.0.0+incompatible` or a pseudo-version. For GitHub it is the release tag.
+- **Case.** Names are compared without regard to case, and so are npm and Go
+  versions. This can also block a second package whose name differs only in
+  case. Go rules are written in the unescaped form (`github.com/Azure/...`,
+  not `!azure`). A Go module path is case-sensitive, but a host that is not
+  makes the module proxy serve one repository under several spellings
+  (`proxy.golang.org` serves `github.com/pkg/errors` as
+  `github.com/Pkg/errors` too), so a rule covers every spelling. GitHub
+  release tags are case-sensitive.
+- **Go module paths are exact.** `go:example.com/mod` does not cover
+  `example.com/mod/v2`, which is another module. Add a rule for each major
+  version, or the prefix rule `go:example.com/mod/*`.
+- **An invalid rule is an error, never a skipped rule.** In an environment
+  variable it stops startup. In the deny object it stops startup, or on a
+  reload keeps the previous list.
+- **Metadata is not changed.** With a version rule the package listing still
+  names the denied version, because bunten never rewrites metadata. A request
+  by dist-tag, such as `/left-pad/latest`, is served as well. A client that
+  resolves to the denied version fails when it asks for the files.
+
+### Deny list
+
+The deny list is the stop switch. A request that a rule covers is answered
+`403` before bunten reads storage or contacts upstream. So it also covers
+objects that are already cached and conditional requests (`If-None-Match`),
+and a denied package is never asked for upstream.
+
+Rules come from two places, and both are in force together:
+
+- `BUNTEN_DENY`: comma-separated rules, fixed at startup.
+- `BUNTEN_DENY_OBJECT`: the storage key of a text object, for example
+  `policy/deny.txt`. bunten reads it at startup and again every
+  `BUNTEN_DENY_REFRESH` (default `1m`). A rule added there takes effect without
+  a restart.
+
+**Writing the deny object.** It is UTF-8 text with one rule per line. `#`
+starts a comment and blank lines are ignored. It may be at most 16MiB and
+hold at most 500,000 rules. The limits bound memory: in a measurement with Bun
+1.5.0, a rule grew the process by 250 to 550 bytes, depending on its kind (a
+version rule for a scoped package costs the most). So a list of 500,000 rules
+takes 120 to 270MB. While a changed list is read, the old one and the new one
+are both in memory. A list of a few thousand rules takes a few megabytes.
+
+```
+# policy/deny.txt
+npm:event-stream@3.3.6        # one version
+npm:some-typosquat            # a whole package
+go:example.com/compromised/*
+github:example/tool@v1.2.3
+```
+
+You write the object to the bucket with your own tools; bunten only reads it.
+It lives in the same storage as the cache, under the same prefix:
+
+```sh
+aws s3 cp deny.txt s3://my-bucket/policy/deny.txt        # with BUNTEN_S3_PREFIX=bunten/: s3://my-bucket/bunten/policy/deny.txt
+gcloud storage cp deny.txt gs://my-bucket/policy/deny.txt
+```
+
+With `fs` storage it is the file `<BUNTEN_FS_ROOT>/policy/deny.txt`. Use a
+lowercase key there: the `fs` backend escapes uppercase letters in file names.
+Replace that file with a rename (`mv`), not by writing into it: bunten could
+read a half-written file. An upload to S3 or Cloud Storage replaces the object
+in one step.
+
+The first segment of the key must not be `npm`, `go` or `github`. Those are
+the prefixes of cached objects, so no client request can make bunten write
+the object.
+
+**Loading and reloading.**
+
+- At startup, an object that does not exist is an empty list, and bunten logs
+  one line. An object that cannot be read, is too large or holds an invalid
+  line stops startup. So with a deny object, bunten starts only when storage
+  and its credentials work. Without one it starts either way.
+- On a reload, the object is applied whole or not at all. If it cannot be
+  read, is too large, holds too many rules or holds an invalid line, bunten
+  keeps the last good list and counts the failure in
+  `bunten_deny_reload_failures_total`. It logs the reason once, and again
+  only when the reason changes or after a reload has worked in between. So a
+  failure that lasts is one log line and a rising counter.
+- A read may take 30 seconds. After that the reload has failed. While the
+  storage backend has still not answered that read, bunten starts no other:
+  each interval until then is a failed reload.
+- An object that was there and is now missing is treated the same way: the
+  last list stays. A deletion by mistake does not lift every block. To remove
+  every rule, write an empty object.
+- Each pod reloads on its own. A new rule is in force everywhere after at most
+  one refresh interval. A pod that restarts while the object is missing starts
+  with an empty list.
+- Alert on `bunten_deny_reload_failures_total`, or on
+  `bunten_deny_last_load_timestamp_seconds` falling behind.
+
+**A version rule for npm also follows the registry metadata.** A tarball is
+normally named `<name>-<version>.tgz`, and a rule for the version in the file
+name is applied first, before anything is read. But nothing forces a registry
+to name a file so. When the deny list has a rule for any version of a
+package, bunten also looks up every tarball request for that package in the
+package metadata, stored or not, and checks the rule on the version that the
+metadata gives the file. So `npm:foo@1.2.3` also stops
+`/npm/foo/-/release.tgz` if that file belongs to 1.2.3, for `GET`, `HEAD` and
+conditional requests alike.
+
+- **What it costs.** For a package with version rules, one fetch of the
+  abbreviated metadata per `BUNTEN_MUTABLE_TTL` and pod. Requests in between
+  use the cached copy. Packages without version rules pay nothing.
+- **If the metadata cannot tell the version, the request is refused.** This
+  happens when the metadata cannot be fetched and no cached copy is left
+  (`502`, or `503` when there is no capacity to fetch it), and when the
+  metadata does not list the file, for example after the version was
+  unpublished (`502`). This holds for stored tarballs too: for a package with
+  version rules, bunten no longer serves from storage while the registry
+  metadata is out of reach. A package rule (`npm:foo`) needs no metadata.
+
+**A rule that arrives while a request is being served.** The deny list is
+looked at when a request arrives and again when its object has come back
+from storage, on a hit and after the fill the request waited for. If a rule
+has arrived in between, the request gets `403`. A fill is finished all the
+same, and the object stays in storage; it is refused at request time from
+then on.
+
+**Audit mode.** With `BUNTEN_DENY_MODE=audit` nothing is refused. Each request
+that a rule covers is logged and counted once with `mode="audit"`. A request
+whose version the metadata cannot tell is logged and counted too, and goes
+on. Use it to see what a list would stop before you enforce it.
+
+### Minimum release age
+
+A hijacked maintainer account publishes a malicious version, and it is
+usually found within hours or days. With `BUNTEN_MIN_RELEASE_AGE=7d` bunten
+does not fill an npm tarball whose version was published less than seven days
+ago. It answers `403`, downloads nothing and stores nothing:
+
+```
+npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
+```
+
+- **Checked when a tarball is filled, not when it is served.** A version that
+  was old enough once stays old enough, so stored objects are not checked
+  again. Tarballs stored before the setting was turned on, or while it was in
+  audit mode, are served.
+- **The age comes from the tarball's `Last-Modified` header.** bunten asks
+  upstream for the tarball and reads the header of the response (after a
+  redirect, of the last response) before it keeps a byte of the body. If the
+  version is too young, it drops the body. The digest still comes from the
+  abbreviated metadata, as without a minimum age.
+- **`Last-Modified` is what the registry's storage reports, not a documented
+  contract.** On `registry.npmjs.org` it is the time the tarball was stored: a
+  few seconds after the publish time for recent versions, and later than the
+  publish time for some old ones (for `is-odd@3.0.1`, 12 minutes later). A
+  later time can only refuse a version for longer. The publisher does not set
+  this header. Another upstream (a mirror, a private registry) may set it
+  differently. If yours reports a date that has nothing to do with the
+  publish time, the check means nothing there: look at the header before you
+  rely on the setting.
+- **The full package metadata is the fallback.** If the response has no
+  `Last-Modified`, or one that is not an HTTP date, bunten drops the
+  response, reads `time[<version>]` from the full metadata, and asks for the
+  tarball again if the version is old enough. If that second response does
+  have a usable `Last-Modified`, it has to pass the check too: the file that
+  is stored is never one whose own header says it is too young. The full
+  document is large
+  (16MB for `typescript`), which is why it is only the fallback. It goes
+  through the same cache and limits as other metadata: a document over
+  `BUNTEN_MUTABLE_MAX_FETCH_BYTES` fails the fill with 502.
+- **The version is the one the metadata gives the file**, not the one in the
+  file name. The exclusions, the fallback and the message use it.
+- **Unknown is refused.** If neither source gives a usable time, the answer
+  is `403` ("release time unknown"). A time in the future counts as too
+  young.
+- **A refusal is not remembered.** The same request succeeds once the version
+  is old enough. Each refused request costs one request to upstream for the
+  tarball's headers.
+- **Exceptions.** `BUNTEN_MIN_RELEASE_AGE_EXCLUDE` lists npm rules that skip
+  the check: your own public packages (`npm:@acme-oss/*`), or one version that
+  carries an urgent fix (`npm:foo@1.2.4`). They are asked first: for an
+  excluded version bunten looks at no time at all.
+- **Audit mode.** With `BUNTEN_MIN_RELEASE_AGE_MODE=audit` nothing is
+  refused. A too-young version is logged and counted, then filled and stored
+  as usual. So is a version whose fallback metadata cannot be fetched
+  ("release time unavailable"), which enforce mode answers `502` or `503`.
+- **There is no fallback to an older version.** Metadata still lists the new
+  version. A lockfile that points at a too-new version fails the install. An
+  install without a lockfile resolves to the newest version and fails too.
+  Bun's own `minimumReleaseAge` setting makes the client pick an older version
+  during resolution; set it to the same value and keep bunten as the
+  enforcement behind it.
+- **Go and GitHub are not covered.** For Go there is no metadata to fall back
+  on: the `Time` in a `.info` file is the commit time, which the author sets,
+  so it proves nothing about when a version appeared. `proxy.golang.org` and
+  GitHub's asset host do send `Last-Modified` on these files, but it has not
+  been checked what the header means there, and bunten does not use it.
+
+### Private names
+
+`BUNTEN_PRIVATE` lists names that belong to you: `npm:@acme/*`,
+`go:corp.example.com/*`. Rules here have no version. A request about such a
+name is answered `404` before anything else is done. Nothing is sent
+upstream, not even the name. Nothing is read from or written to storage, and
+nothing is cached. This protects against dependency confusion and keeps
+internal names off the public registry.
+
+The answer is `404`, not `403`, on purpose. With
+`GOPROXY=http://bunten.ci.svc:8080/go,direct` the `go` command moves on to the
+next source only after `404` or `410`. That is what a private module needs:
+bunten says "not here", and `go` fetches the module directly. A deny rule
+answers `403` for the opposite reason: `go` then stops and does not fall
+through to `direct`.
+
+- A name that is both private and denied is answered `403`.
+- There is no audit mode.
+- Private answers are counted but not logged line by line: for a private Go
+  module they are normal traffic.
+- The `go` command asks about every parent path of a package it does not
+  know, down to `corp.example.com` itself. To keep that host name off the
+  public proxy as well, list both `go:corp.example.com/*` and
+  `go:corp.example.com`.
+- The `go` command also asks the public checksum database about a module it
+  fetched directly. That request does not go through bunten. Set `GOPRIVATE`
+  (or `GONOSUMDB`) on the runners for your private module paths.
+- For npm, a private scope still needs its own registry setting in the client
+  (`@acme:registry=...`). bunten only makes sure a missing setting ends in
+  `404` and not in a lookup on the public registry.
+
+### What clients see
+
+Tested with npm 11.21.3, Bun 1.5.0 and Go 1.27.5.
+
+A denied or too-young npm tarball:
+
+```
+npm error code E403
+npm error 403 403 Forbidden - GET http://bunten.ci.svc:8080/npm/is-odd/-/is-odd-3.0.1.tgz
+npm error 403 In most cases, you or one of your dependencies are requesting a package version that is forbidden by your security policy, or on a server you do not have access to.
+```
+
+```
+error: GET http://bunten.ci.svc:8080/npm/is-odd/-/is-odd-3.0.1.tgz - 403
+```
+
+npm and Bun do not print the response body. The reason is in bunten's log,
+and `curl` on the same URL shows it:
+
+```
+npm:is-odd@3.0.1 is denied by rule npm:is-odd@3.0.1
+```
+
+The `go` command prints the body:
+
+```
+go: github.com/pkg/errors@v0.9.1: reading http://bunten.ci.svc:8080/go/github.com/pkg/errors/@v/v0.9.1.info: 403 Forbidden
+	server response: go:github.com/pkg/errors@v0.9.1 is denied by rule go:github.com/pkg/errors@v0.9.1
+```
+
+A private npm name ends in `npm error code E404`. A private Go module makes
+`go` continue with the next entry of `GOPROXY`.
+
+bunten logs each refusal and each audit hit:
+
+```
+[bunten] policy deny (enforce): npm:is-odd@3.0.1 is denied by rule npm:is-odd@3.0.1
+[bunten] policy min_release_age (audit): npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
+```
+
+These lines are capped at 50 per 10 seconds, and a following line says how
+many were left out. The counters count every decision.
+
+### Example
+
+A cluster that blocks one known-bad version at once, takes further blocks
+from the bucket, holds new npm versions back for a week, and keeps its own
+names off the public registries:
+
+```sh
+export BUNTEN_STORAGE=s3
+export BUNTEN_S3_BUCKET=ci-cache
+export BUNTEN_DENY=npm:event-stream@3.3.6
+export BUNTEN_DENY_OBJECT=policy/deny.txt
+export BUNTEN_MIN_RELEASE_AGE=7d
+export BUNTEN_MIN_RELEASE_AGE_EXCLUDE='npm:@acme-oss/*'
+export BUNTEN_PRIVATE='npm:@acme/*,go:corp.example.com/*,go:corp.example.com'
+bun run src/main.ts
+```
+
+```
+[bunten] deny list loaded: 0 rule(s) from policy/deny.txt
+[bunten] policy: deny (enforce): 1 from config + 0 from policy/deny.txt, reloaded every 1m; npm minimum release age (enforce): 7d, 1 exclusion(s); private names: 3 rule(s)
+```
+
+Later a release of `some-lib` turns out to be malicious. Its tarball is
+already in the cache. Add one line and upload the object:
+
+```sh
+echo 'npm:some-lib@4.2.1   # advisory, 2026-12-23' >> deny.txt
+aws s3 cp deny.txt s3://ci-cache/policy/deny.txt
+```
+
+Within a minute every pod logs `deny list reloaded: 1 rule(s) from
+policy/deny.txt`, and `/npm/some-lib/-/some-lib-4.2.1.tgz` answers `403` on
+all of them. The stored object stays in the bucket; delete it separately if
+you want it gone.
+
+### Limits
+
+- **A deny cannot recall what a runner already has.** Package manager caches,
+  CI cache actions and built images keep the files.
+- **Tarballs are served with a one-year `immutable` cache header.** An HTTP
+  cache between a runner and bunten may keep serving a tarball after it was
+  denied.
+- **A presigned URL stays valid until it expires.** In `redirect` serve mode,
+  a URL handed out before the rule arrived still works for up to
+  `BUNTEN_PRESIGN_TTL`.
+- **A rule takes up to one refresh interval to arrive.** A response that is
+  already being sent when it arrives is finished.
+- **The policy binds only runners that cannot reach the registries
+  directly.** It is enforcement only if egress from the runners is restricted
+  to bunten. Clients that take tarball URLs from metadata bypass it without
+  any ill intent: pnpm and Bun without a lockfile download tarballs straight
+  from `registry.npmjs.org` (see [Usage](#usage)). With Bun 1.5.0, `bun add`
+  of a denied version succeeded for this reason, while `bun install
+  --frozen-lockfile` got the `403`.
+- **A version rule for npm depends on the registry metadata.** It is checked
+  on the version that the metadata gives a tarball. For a package with
+  version rules, a tarball is refused while the metadata is out of reach or
+  no longer lists it, even if it is stored. See [Deny list](#deny-list).
+- **A version rule stops one version string.** In Go the same commit can be
+  asked for under a pseudo-version. Deny the module if that matters.
+- **Private names stop lookups that tools make on their own.** They do not
+  stop code on a runner from sending a name upstream on purpose, for example
+  as part of another package name.
+- **The minimum release age trusts what upstream says.** It reads the
+  `Last-Modified` header of the tarball response, and the `time` field of the
+  metadata as the fallback. Neither is signed, and the header is not a
+  documented contract. It checks only npm tarballs, only when they are filled.
+
 ## Configuration
 
 All settings come from environment variables and all are optional, except that
@@ -413,8 +818,16 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_SPOOL_DIR` | `<os tmpdir>/bunten-spool` (`/tmp/bunten-spool` in the image) | Temp dir for immutable downloads; old `<uuid>.part` leftovers are removed at startup |
 | `BUNTEN_SPOOL_MAX_BYTES` | `2GiB` | Disk for all spool files that exist at one time (then 503 + `Retry-After`). At least `BUNTEN_MAX_OBJECT_BYTES`; the default grows to that value |
 | `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
+| `BUNTEN_DENY` | – | Deny [rules](#rules), comma-separated. A request they cover is answered 403. An invalid rule stops startup |
+| `BUNTEN_DENY_OBJECT` | – | Storage key of a text object with more deny rules, one per line, such as `policy/deny.txt`. Read at startup and on every refresh. At most 16MiB and 500,000 rules. Its first segment must not be `npm`, `go` or `github` |
+| `BUNTEN_DENY_REFRESH` | `1m` | How often the deny object is read again. At least `1s`, at most `1d` |
+| `BUNTEN_DENY_MODE` | `enforce` | `enforce` refuses. `audit` logs and counts what would be refused, and serves it |
+| `BUNTEN_MIN_RELEASE_AGE` | `0` (off) | Minimum age of an npm version when its tarball is filled, such as `7d`. A younger version is answered 403 and not stored. A number without a unit is refused, except `0` |
+| `BUNTEN_MIN_RELEASE_AGE_EXCLUDE` | – | npm rules, comma-separated, that skip the age check |
+| `BUNTEN_MIN_RELEASE_AGE_MODE` | `enforce` | `enforce` or `audit`, as for the deny list |
+| `BUNTEN_PRIVATE` | – | Name and prefix rules, comma-separated, for names that are answered 404 and never looked up upstream |
 
-Durations accept `ms`, `s`, `m` and `h`. Sizes accept `B`, `KB`/`KiB`,
+Durations accept `ms`, `s`, `m`, `h` and `d`. Sizes accept `B`, `KB`/`KiB`,
 `MB`/`MiB` and `GB`/`GiB`.
 
 ### Credentials
@@ -560,6 +973,19 @@ hostile:
 - **Verified npm tarballs.** An npm tarball is stored only after its hash
   matches the registry's published integrity value. Go modules and GitHub
   release assets are stored unverified.
+- **The policy cannot be moved by a client.** Deny rules, private names and
+  the minimum release age are checked against names and versions that the
+  adapters have validated, and against rules that were validated when they
+  were read. The request-path check runs before storage is read and before
+  upstream is contacted. No client request can read or write the deny object:
+  every key a request produces starts with an adapter's name, and the
+  object's key may not. Where the policy cannot decide, it refuses: an
+  unknown publish time is too young, a failed reload keeps the last list, and
+  until a configured deny object has been read once, requests about a package
+  get 503.
+- **The policy is as trustworthy as the bucket and the network.** Whoever can
+  write the bucket can change the deny object. And a runner that can reach a
+  registry directly is not bound by any of it. See [Limits](#limits).
 
 ## Development
 
@@ -577,7 +1003,7 @@ src/
   main.ts              entry point (Bun.serve)
   server.ts            method filter, /healthz, /metrics, prefix routing
   config.ts            environment configuration
-  core/                types, cache engine, singleflight, semaphore, spool, LRU, metrics, path validation
+  core/                types, cache engine, policy, singleflight, semaphore, spool, LRU, metrics, path validation
   adapters/npm.ts      npm route table + tarball integrity verification
   adapters/go.ts       GOPROXY route table
   adapters/github.ts   GitHub release asset route table + repository allowlist
@@ -620,6 +1046,17 @@ it in `src/server.ts`.
   repositories are not served.
 - **npm and Go follow any upstream redirect.** Only the GitHub adapter limits
   redirect targets.
+- **No advisory feed.** Nothing fills the deny object for you. Rules are
+  written by hand or by your own tooling.
+- **No version ranges in rules.** A rule names one exact version or a whole
+  package.
+- **No minimum release age for Go and GitHub.** See
+  [Minimum release age](#minimum-release-age).
+- **Too-new versions are not hidden from metadata.** A client is not steered
+  to an older version; an install that resolves to a too-new version fails.
+- **No local file as a deny source.** The deny object is read through the
+  storage backend only. With `fs` storage that is a file under
+  `BUNTEN_FS_ROOT`.
 - **No progressive serving on a cold miss.** The client receives nothing until
   the full download is hashed and stored. This is deliberate.
 - **Fills always read back from storage.** With S3, that is one extra round
