@@ -99,7 +99,7 @@ export function createApp(config: Config, deps: AppDeps): App {
       // The policy is asked before anything is done for the route, so a
       // refusal covers stored objects and conditional requests as well, and
       // nothing is read from storage or sent upstream for a refused name.
-      const verdict = policy.check(adapter.name, route.subject);
+      const verdict = policy.check(adapter.name, route.subject, req);
       if (verdict) {
         const extra: Record<string, string> = { "cache-control": "no-store" };
         if (verdict.status === 503) extra["retry-after"] = "1";

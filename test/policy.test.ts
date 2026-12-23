@@ -8,13 +8,13 @@ import { Metrics } from "../src/core/metrics.ts";
 import {
   DenyList,
   MAX_DENY_OBJECT_BYTES,
+  MAX_DENY_RULES,
   RuleSet,
   formatAge,
   formatDuration,
   parseHttpDate,
   parseReleaseTime,
   parseRule,
-  parseRuleLines,
   type Rule,
 } from "../src/core/policy.ts";
 import type { Subject } from "../src/core/types.ts";
@@ -237,20 +237,51 @@ describe("rule parsing", () => {
     expect(() => parseRule(`npm:${"a".repeat(3000)}`)).toThrow(/^invalid rule "npm:a{76}\.\.\.": too long$/);
   });
 
-  test("deny object text: one rule per line, comments and blank lines", () => {
-    const rules = parseRuleLines(
+  const fromText = (text: string, max?: number) => RuleSet.fromLines(new TextEncoder().encode(text), max);
+
+  test("deny object text: one rule per line, comments and blank lines", async () => {
+    const set = await fromText(
       ["# malware, 2026-12-01", "", "npm:left-pad@1.3.0", "  go:github.com/pkg/errors   # the whole module", "\t", "github:oven-sh/bun@bun-v1.5.0\r", "npm:@acme/*#no space"].join("\n"),
     );
-    expect(rules.map((r) => r.text)).toEqual(["npm:left-pad@1.3.0", "go:github.com/pkg/errors", "github:oven-sh/bun@bun-v1.5.0", "npm:@acme/*"]);
-    expect(parseRuleLines("")).toEqual([]);
-    expect(parseRuleLines("\n# only a comment\n")).toEqual([]);
+    expect(set.size).toBe(4);
+    expect(set.match("npm", { name: "left-pad", version: "1.3.0" })).toBe("npm:left-pad@1.3.0");
+    expect(set.match("go", { name: "github.com/pkg/errors" })).toBe("go:github.com/pkg/errors");
+    expect(set.match("github", { name: "oven-sh/bun", version: "bun-v1.5.0" })).toBe("github:oven-sh/bun@bun-v1.5.0");
+    expect(set.match("npm", { name: "@acme/tool" })).toBe("npm:@acme/*");
+    expect((await fromText("")).size).toBe(0);
+    expect((await fromText("\n# only a comment\n")).size).toBe(0);
+    // A last line without a line end counts, and so do Windows line ends.
+    expect((await fromText("npm:a\r\nnpm:b")).size).toBe(2);
+    // The byte order mark that some editors put first is white space.
+    expect((await fromText("\uFEFFnpm:a\nnpm:b\n")).match("npm", { name: "a" })).toBe("npm:a");
   });
 
-  test("an invalid line is an error that names the line, never a skipped line", () => {
-    expect(() => parseRuleLines("npm:a\n\nnpm:b@1.x\nnpm:c\n")).toThrow(/^line 3: invalid rule "npm:b@1\.x": /);
+  test("an invalid line is an error that names the line, never a skipped line", async () => {
+    await expect(fromText("npm:a\n\nnpm:b@1.x\nnpm:c\n")).rejects.toThrow(/^line 3: invalid rule "npm:b@1\.x": /);
     // Two rules on one line are not two rules.
-    expect(() => parseRuleLines("npm:a, npm:b")).toThrow(/^line 1: /);
-    expect(() => parseRuleLines("npm:a npm:b")).toThrow(/^line 1: /);
+    await expect(fromText("npm:a, npm:b")).rejects.toThrow(/^line 1: /);
+    await expect(fromText("npm:a npm:b")).rejects.toThrow(/^line 1: /);
+    // Bytes that are not UTF-8 are an error of their line.
+    await expect(RuleSet.fromLines(new Uint8Array([0x6e, 0x70, 0x6d, 0x3a, 0x61, 0x0a, 0x6e, 0x70, 0x6d, 0x3a, 0xff, 0xfe]))).rejects.toThrow(/^line 2: not valid UTF-8$/);
+  });
+
+  test("more rules than the cap is an error; the same rule twice counts once", async () => {
+    await expect(fromText("npm:a\nnpm:b\nnpm:c\n", 2)).rejects.toThrow(/^the object holds more than 2 rules$/);
+    expect((await fromText("npm:a\nnpm:b\nnpm:A\nnpm:b # again\n", 2)).size).toBe(2);
+  });
+
+  test("a long object is parsed in batches that let other work run in between", async () => {
+    let text = "";
+    for (let i = 0; i < 12_000; i++) text += `npm:pkg-${i}@1.0.0\n`;
+    let done = false;
+    const parsing = fromText(text).then((set) => {
+      done = true;
+      return set;
+    });
+    // The parser has stopped after its first batch; this runs before it goes on.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(done).toBe(false);
+    expect((await parsing).size).toBe(12_000);
   });
 });
 
@@ -436,8 +467,11 @@ describe("policy configuration", () => {
     expect(() => loadConfig({ BUNTEN_DENY_MODE: "warn" })).toThrow(/BUNTEN_DENY_MODE must be enforce or audit/);
     expect(() => loadConfig({ BUNTEN_MIN_RELEASE_AGE_MODE: "off" })).toThrow(/BUNTEN_MIN_RELEASE_AGE_MODE must be enforce or audit/);
     expect(() => loadConfig({ BUNTEN_MIN_RELEASE_AGE: "7 days" })).toThrow(/invalid duration/);
-    expect(() => loadConfig({ BUNTEN_DENY_REFRESH: "0" })).toThrow(/BUNTEN_DENY_REFRESH must be greater than 0/);
-    expect(() => loadConfig({ BUNTEN_DENY_REFRESH: "30d" })).toThrow(/BUNTEN_DENY_REFRESH must be greater than 0 and at most 1d/);
+    for (const short of ["0", "5ms", "999ms", "0.5s"]) {
+      expect(() => loadConfig({ BUNTEN_DENY_REFRESH: short })).toThrow(/BUNTEN_DENY_REFRESH must be at least 1s and at most 1d/);
+    }
+    expect(() => loadConfig({ BUNTEN_DENY_REFRESH: "30d" })).toThrow(/BUNTEN_DENY_REFRESH must be at least 1s and at most 1d/);
+    expect(loadConfig({ BUNTEN_DENY_REFRESH: "1s" }).policy.denyRefreshMs).toBe(1000);
     expect(loadConfig({ BUNTEN_DENY_REFRESH: "1d" }).policy.denyRefreshMs).toBe(DAY);
   });
 
@@ -629,7 +663,7 @@ describe("deny list", () => {
     expect(up.requests.length).toBe(0);
   });
 
-  test("fill-time check: a tarball whose file name does not show the version is refused on the metadata's version", async () => {
+  test("a tarball whose file name does not show the version is refused on the metadata's version", async () => {
     const up = npmRegistry("left-pad", () => ({ "1.3.0": { file: "release.tgz" }, "1.2.0": { file: "left-pad-9.9.9.tgz" }, "1.1.0": {} }));
     const t = app(up.url, { env: { BUNTEN_DENY: "npm:left-pad@1.3.0,npm:left-pad@1.2.0" } });
 
@@ -651,6 +685,210 @@ describe("deny list", () => {
     expect(decisions(t, "npm", "deny", "enforce")).toBe(2);
     expect(t.app.metrics.integrityFailures.get({ ecosystem: "npm" })).toBe(0);
     expect((await t.get("/npm/left-pad/-/left-pad-1.1.0.tgz")).status).toBe(200);
+  });
+
+  test("a version rule stops a stored tarball whatever its file name is: GET, HEAD and conditional requests", async () => {
+    const up = npmRegistry("foo", () => ({ "1.2.3": { file: "release.tgz" }, "1.2.4": { file: "foo-9.9.9.tgz" }, "1.0.0": { file: "other.tgz" }, "1.1.0": {} }));
+    const storage = new PolicyStorage();
+    storage.deny = "";
+    const t = app(up.url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY } });
+    await t.app.policy.start();
+    const paths = ["/npm/foo/-/release.tgz", "/npm/foo/-/foo-9.9.9.tgz", "/npm/foo/-/other.tgz", "/npm/foo/-/foo-1.1.0.tgz"];
+    for (const path of paths) expect((await t.get(path)).status).toBe(200);
+    const hit = await t.get(paths[0]!);
+    expect(hit.headers.get("x-bunten-cache")).toBe("HIT");
+    const etag = hit.headers.get("etag")!;
+    expect((await t.get(paths[0]!, { headers: { "if-none-match": etag } })).status).toBe(304);
+
+    // Neither file name shows the version it belongs to.
+    storage.deny = "npm:foo@1.2.3\nnpm:foo@1.2.4\n";
+    expect(await t.app.policy.deny.reload()).toBe(true);
+    const readsBefore = storage.reads.length;
+
+    for (const init of [{}, { method: "HEAD" }, { headers: { "if-none-match": etag } }]) {
+      const r = await t.get(paths[0]!, init);
+      expect(r.status).toBe(403);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.get("etag")).toBeNull();
+      if (!("method" in init)) expect(await r.text()).toBe("npm:foo@1.2.3 is denied by rule npm:foo@1.2.3\n");
+    }
+    const other = await t.get(paths[1]!);
+    expect(other.status).toBe(403);
+    expect(await other.text()).toBe("npm:foo@1.2.4 is denied by rule npm:foo@1.2.4\n");
+    // Refused before the objects were looked up. They stay stored.
+    expect(storage.reads.length).toBe(readsBefore);
+    expect(storage.has("npm/tarballs/foo/release.tgz")).toBe(true);
+    expect(decisions(t, "npm", "deny", "enforce")).toBe(4);
+
+    // The other versions of the package are served from storage as before.
+    for (const path of paths.slice(2)) {
+      const r = await t.get(path);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("x-bunten-cache")).toBe("HIT");
+      await r.arrayBuffer();
+    }
+    expect(decisions(t, "npm", "deny", "enforce")).toBe(4);
+  });
+
+  test("the metadata lookup costs one fetch per TTL for a package with version rules, and nothing for any other", async () => {
+    const DENY = { BUNTEN_DENY: "npm:foo@9.9.9" };
+    const foo = npmRegistry("foo", () => ({ "1.1.0": {} }));
+    const t = app(foo.url, { env: DENY });
+    for (let i = 0; i < 5; i++) expect((await t.get("/npm/foo/-/foo-1.1.0.tgz")).status).toBe(200);
+    // The miss fetched the document; the four hits looked the version up in the cached copy.
+    expect(foo.count("/foo")).toBe(1);
+    t.clock.now += 6 * 60_000; // past BUNTEN_MUTABLE_TTL
+    for (let i = 0; i < 5; i++) expect((await t.get("/npm/foo/-/foo-1.1.0.tgz")).headers.get("x-bunten-cache")).toBe("HIT");
+    expect(foo.count("/foo")).toBe(2);
+
+    // No version rule names "bar": a hit asks for no metadata at all.
+    const bar = npmRegistry("bar", () => ({ "1.1.0": {} }));
+    const t2 = app(bar.url, { env: DENY });
+    expect((await t2.get("/npm/bar/-/bar-1.1.0.tgz")).status).toBe(200);
+    t2.clock.now += 6 * 60_000;
+    expect((await t2.get("/npm/bar/-/bar-1.1.0.tgz")).headers.get("x-bunten-cache")).toBe("HIT");
+    expect(bar.count("/bar")).toBe(1);
+  });
+
+  test("a miss on a package with version rules resolves the metadata once: the fill takes over what the deny check found", async () => {
+    const up = npmRegistry("foo", () => ({ "1.1.0": {} }));
+    // With no TTL, every lookup of the metadata is a fetch from upstream.
+    const t = app(up.url, { env: { BUNTEN_DENY: "npm:foo@9.9.9", BUNTEN_MUTABLE_TTL: "0" } });
+    expect((await t.get("/npm/foo/-/foo-1.1.0.tgz")).status).toBe(200);
+    expect(up.count("/foo")).toBe(1);
+  });
+
+  test("with version rules, a stored tarball whose version the metadata cannot tell is refused: 502, or 503 for lack of capacity", async () => {
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { file: "release.tgz" } }));
+    const first = app(reg.url);
+    expect((await first.get("/npm/foo/-/release.tgz")).status).toBe(200);
+    const storage = first.storage;
+    const DENY = { BUNTEN_DENY: "npm:foo@9.9.9" };
+
+    // Another pod, with nothing in its metadata cache, and a registry that is down.
+    const down = upstream(() => new Response("boom", { status: 500 }));
+    const t = app(down.url, { storage, env: DENY });
+    const r = await t.get("/npm/foo/-/release.tgz");
+    expect(r.status).toBe(502);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(await r.text()).toBe("bad gateway: npm:foo has deny rules for versions, and the version of this file is unknown: package metadata unavailable\n");
+    // No rule matched: this is not a decision of the deny list.
+    expect(decisions(t, "npm", "deny", "enforce")).toBe(0);
+    expect(lines(warn)).toEqual(["[bunten] policy: npm:foo has deny rules for versions, and the version of this file is unknown: package metadata unavailable"]);
+    // Without a version rule for the package, the stored object is served as before.
+    expect((await app(down.url, { storage }).get("/npm/foo/-/release.tgz")).status).toBe(200);
+
+    // The registry no longer lists the tarball (the version was unpublished).
+    const unlisted = npmRegistry("foo", () => ({ "1.0.0": {} }));
+    const r2 = await app(unlisted.url, { storage, env: DENY }).get("/npm/foo/-/release.tgz");
+    expect(r2.status).toBe(502);
+    expect(await r2.text()).toContain("the version of this file is unknown: no version in metadata has dist.tarball path /foo/-/release.tgz");
+
+    // No capacity to fetch the metadata.
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const busyUp = upstream(async (req, path) => {
+      if (path !== "/blocker") return fetch(new Request(reg.url + path, { headers: req.headers }));
+      reached.resolve();
+      await gate.promise;
+      return Response.json({});
+    });
+    const t3 = app(busyUp.url, { storage, env: { ...DENY, BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES: "1", BUNTEN_MUTABLE_FETCH_QUEUE: "0" } });
+    const blocker = t3.get("/npm/blocker");
+    await reached.promise;
+    const busy = await t3.get("/npm/foo/-/release.tgz");
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("retry-after")).toBe("1");
+    expect(t3.app.metrics.overloadRejections.get({ ecosystem: "npm", class: "immutable" })).toBe(1);
+    gate.resolve();
+    expect((await blocker).status).toBe(200);
+    expect((await t3.get("/npm/foo/-/release.tgz")).status).toBe(200);
+  });
+
+  test("audit mode: a version the metadata cannot tell is logged and counted, and the request goes on", async () => {
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { file: "release.tgz" } }));
+    const first = app(reg.url);
+    expect((await first.get("/npm/foo/-/release.tgz")).status).toBe(200);
+
+    const down = upstream(() => new Response("boom", { status: 500 }));
+    const t = app(down.url, { storage: first.storage, env: { BUNTEN_DENY: "npm:foo@9.9.9", BUNTEN_DENY_MODE: "audit" } });
+    const r = await t.get("/npm/foo/-/release.tgz");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-bunten-cache")).toBe("HIT");
+    expect(new Uint8Array(await r.arrayBuffer())).toEqual(tgz);
+    expect(decisions(t, "npm", "deny", "audit")).toBe(1);
+    expect(lines(warn)).toEqual(["[bunten] policy deny (audit): npm:foo has deny rules for versions, and the version of this file is unknown: package metadata unavailable"]);
+  });
+
+  test.each([
+    ["an npm version rule that only the metadata's version matches", "/npm/foo/-/release.tgz", "npm:foo@1.2.3", "npm:foo@1.2.3 is denied by rule npm:foo@1.2.3"],
+    ["an npm package rule", "/npm/foo/-/release.tgz", "npm:foo", "npm:foo is denied by rule npm:foo"],
+    ["a Go version rule", "/go/example.com/mod/@v/v1.0.0.zip", "go:example.com/mod@v1.0.0", "go:example.com/mod@v1.0.0 is denied by rule go:example.com/mod@v1.0.0"],
+  ])("%s that arrives while a fill is running stops the leader and the waiter", async (_name, path, rule, message) => {
+    const held = path.slice(path.indexOf("/", 1));
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { file: "release.tgz" } }));
+    const up = upstream(async (req, p) => {
+      if (p !== held) return fetch(new Request(reg.url + p, { headers: req.headers }));
+      reached.resolve();
+      await gate.promise;
+      return new Response(tgz);
+    });
+    const storage = new PolicyStorage();
+    storage.deny = "";
+    const t = app(up.url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY } });
+    await t.app.policy.start();
+
+    const leader = t.get(path);
+    const waiter = t.get(path);
+    // The leader's download is held open at upstream; the waiter has joined its fill.
+    await reached.promise;
+    storage.deny = `${rule}\n`;
+    expect(await t.app.policy.deny.reload()).toBe(true);
+    gate.resolve();
+
+    for (const r of [await leader, await waiter]) {
+      expect(r.status).toBe(403);
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(await r.text()).toBe(`${message}\n`);
+    }
+    expect(up.count(held)).toBe(1);
+    const eco = path.split("/")[1]!;
+    expect(decisions(t, eco, "deny", "enforce")).toBe(2);
+    // The fill was finished and its object is stored. It is refused at request time from now on.
+    expect(t.storage.writes).toBe(1);
+    expect((await t.get(path)).status).toBe(403);
+    expect(decisions(t, eco, "deny", "enforce")).toBe(3);
+  });
+
+  test("audit mode: a rule that arrives while a fill is running is counted once for each request, and nothing is refused", async () => {
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const reg = npmRegistry("foo", () => ({ "1.2.3": { file: "release.tgz" } }));
+    const up = upstream(async (req, p) => {
+      if (p === "/foo/-/release.tgz") {
+        reached.resolve();
+        await gate.promise;
+      }
+      return fetch(new Request(reg.url + p, { headers: req.headers }));
+    });
+    const storage = new PolicyStorage();
+    storage.deny = "";
+    const t = app(up.url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY, BUNTEN_DENY_MODE: "audit" } });
+    await t.app.policy.start();
+    const leader = t.get("/npm/foo/-/release.tgz");
+    const waiter = t.get("/npm/foo/-/release.tgz");
+    await reached.promise;
+    storage.deny = "npm:foo@1.2.3\n";
+    expect(await t.app.policy.deny.reload()).toBe(true);
+    gate.resolve();
+    for (const r of [await leader, await waiter]) {
+      expect(r.status).toBe(200);
+      expect(new Uint8Array(await r.arrayBuffer())).toEqual(tgz);
+    }
+    expect(decisions(t, "npm", "deny", "audit")).toBe(2);
+    expect(lines(warn).length).toBe(2);
   });
 
   test("Go: a version rule denies .info, .mod and .zip; a module rule denies the listings too", async () => {
@@ -721,10 +959,10 @@ describe("deny list", () => {
     const r = await t.get(`/npm${TARBALL}`);
     expect(r.status).toBe(200);
     expect(new Uint8Array(await r.arrayBuffer())).toEqual(tgz);
-    // Counted once: the file name showed the version, so the fill does not ask again.
+    // Counted once for the request, though the list is looked at again after the fill.
     expect(decisions(t, "npm", "deny", "audit")).toBe(1);
 
-    // The fill-time check is audited as well.
+    // A rule that only the metadata's version matches is audited as well, once.
     expect((await t.get("/npm/left-pad/-/release.tgz")).status).toBe(200);
     expect(decisions(t, "npm", "deny", "audit")).toBe(2);
     expect(decisions(t, "npm", "deny", "enforce")).toBe(0);
@@ -840,7 +1078,7 @@ describe("deny object", () => {
     ["an invalid line", "npm:left-pad\nnot a rule\n", /line 2: invalid rule "not a rule"/],
     ["a read error", new Error("bucket unavailable"), /bucket unavailable/],
     ["the object was deleted", null, /the object no longer exists/],
-    ["bytes that are not UTF-8", new Uint8Array([0x6e, 0x70, 0x6d, 0x3a, 0xff, 0xfe]), /not valid UTF-8/],
+    ["bytes that are not UTF-8", new Uint8Array([0x6e, 0x70, 0x6d, 0x3a, 0xff, 0xfe]), /line 1: not valid UTF-8/],
     ["an object over the size cap", new Uint8Array(MAX_DENY_OBJECT_BYTES + 1).fill(0x0a), /larger than 16777216 bytes/],
   ])("a reload that finds %s keeps the last good list, and is logged and counted", async (_name, broken, message) => {
     const storage = new PolicyStorage();
@@ -853,11 +1091,12 @@ describe("deny object", () => {
     storage.deny = broken;
     expect(await t.app.policy.deny.reload()).toBe(false);
     expect(await t.app.policy.deny.reload()).toBe(false);
+    // Each failure is counted; the same failure is logged once.
     expect(t.app.metrics.denyReloadFailures.get({})).toBe(2);
-    expect(lines(error).length).toBe(2);
+    expect(lines(error).length).toBe(1);
     expect(lines(error)[0]).toMatch(message);
     expect(lines(error)[0]).toStartWith(`[bunten] deny list reload failed (${DENY_KEY}): `);
-    expect(lines(error)[0]).toEndWith("keeping the last list (2 rule(s) from the object)");
+    expect(lines(error)[0]).toContain("; keeping the last list (2 rule(s) from the object). ");
     // The list is unchanged, and so is the time of the last good load.
     expect((await t.get("/npm/left-pad")).status).toBe(403);
     expect((await t.get("/npm/is-odd/3.0.1")).status).toBe(403);
@@ -873,20 +1112,26 @@ describe("deny object", () => {
     expect(t.app.metrics.denyLastLoad.get({})).toBe(loadedAt! + 120);
   });
 
-  test("the size cap holds when the backend announces a smaller size than it sends", async () => {
+  test("a backend that sends more than the size it announced is given up at once", async () => {
     class LyingStorage extends MemoryStorage {
       big = false;
+      pulls = 0;
       override async get(key: string): Promise<StoredObject | null> {
         if (key !== DENY_KEY) return super.get(key);
         if (!this.big) return { body: new Blob(["npm:left-pad\n"]), size: 13 };
         const chunk = new Uint8Array(1024 * 1024).fill(0x0a);
         let sent = 0;
-        const body = new ReadableStream<Uint8Array>({
-          pull(c) {
-            if (sent++ < 17) c.enqueue(chunk);
-            else c.close();
+        const pulled = () => this.pulls++;
+        const body = new ReadableStream<Uint8Array>(
+          {
+            pull(c) {
+              pulled();
+              if (sent++ < 17) c.enqueue(chunk);
+              else c.close();
+            },
           },
-        });
+          { highWaterMark: 0 },
+        );
         return { body, size: 13 };
       }
     }
@@ -895,7 +1140,9 @@ describe("deny object", () => {
     await t.app.policy.start();
     storage.big = true;
     expect(await t.app.policy.deny.reload()).toBe(false);
-    expect(lines(error)[0]).toMatch(/larger than 16777216 bytes/);
+    expect(lines(error)[0]).toMatch(/the read gave more than the 13 bytes the backend announced/);
+    // Not one of the 17 chunks was asked for after the first.
+    expect(storage.pulls).toBeLessThanOrEqual(2);
     expect((await t.get("/npm/left-pad")).status).toBe(403);
   });
 
@@ -933,6 +1180,94 @@ describe("deny object", () => {
     expect(await t.app.policy.deny.reload()).toBe(true);
     expect(await t.app.policy.deny.reload()).toBe(true);
     expect(lines(log).slice(1)).toEqual([`[bunten] deny list reload works again (${DENY_KEY})`]);
+  });
+
+  test("a failure that repeats is logged once, a different one again, and every one is counted", async () => {
+    const storage = new PolicyStorage();
+    storage.deny = "npm:left-pad\n";
+    const t = app(up().url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY } });
+    await t.app.policy.start();
+    const reload = () => t.app.policy.deny.reload();
+
+    storage.deny = new Error("bucket unavailable");
+    for (let i = 0; i < 3; i++) expect(await reload()).toBe(false);
+    expect(lines(error).length).toBe(1);
+    expect(lines(error)[0]).toEndWith("This is logged again only when the reason changes; every failed reload is counted");
+
+    // Another reason is a new line; the same one again is not.
+    storage.deny = "not a rule\n";
+    expect(await reload()).toBe(false);
+    expect(await reload()).toBe(false);
+    expect(lines(error).length).toBe(2);
+    expect(lines(error)[1]).toMatch(/line 1: invalid rule "not a rule"/);
+    storage.deny = new Error("bucket unavailable");
+    expect(await reload()).toBe(false);
+    expect(lines(error).length).toBe(3);
+
+    // After a reload that worked, the first failure is logged again.
+    storage.deny = "npm:left-pad\n";
+    expect(await reload()).toBe(true);
+    storage.deny = new Error("bucket unavailable");
+    expect(await reload()).toBe(false);
+    expect(lines(error).length).toBe(4);
+    expect(t.app.metrics.denyReloadFailures.get({})).toBe(7);
+    expect((await t.get("/npm/left-pad")).status).toBe(403);
+  });
+
+  test("an object with more rules than the cap is an error, and the last list stays", async () => {
+    const storage = new PolicyStorage();
+    storage.deny = "npm:left-pad\n";
+    const t = app(up().url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY } });
+    await t.app.policy.start();
+
+    const rules: string[] = [];
+    for (let i = 0; i <= MAX_DENY_RULES; i++) rules.push(`npm:p${i}`);
+    storage.deny = rules.join("\n");
+    expect(await t.app.policy.deny.reload()).toBe(false);
+    expect(lines(error)[0]).toMatch(/the object holds more than 500000 rules; keeping the last list \(1 rule\(s\) from the object\)/);
+    expect(t.app.policy.deny.sizes.object).toBe(1);
+    expect((await t.get("/npm/left-pad")).status).toBe(403);
+    expect((await t.get("/npm/p0")).status).not.toBe(403);
+
+    // Exactly the cap is a list like any other.
+    rules.pop();
+    storage.deny = rules.join("\n");
+    expect(await t.app.policy.deny.reload()).toBe(true);
+    expect(t.app.policy.deny.sizes.object).toBe(MAX_DENY_RULES);
+    expect((await t.get("/npm/p499999")).status).toBe(403);
+    expect((await t.get("/npm/left-pad")).status).not.toBe(403);
+  });
+
+  test("a long object replaces the list only when all of it is parsed", async () => {
+    const storage = new PolicyStorage();
+    storage.deny = "npm:left-pad\n";
+    const deny = new DenyList({ fixed: [], storage, key: DENY_KEY, metrics: new Metrics(), now: () => T0 });
+    await deny.load();
+
+    let text = "";
+    for (let i = 0; i < 12_000; i++) text += `npm:pkg-${i}\n`;
+    storage.deny = text;
+    let done = false;
+    const reloading = deny.reload().then((ok) => {
+      done = true;
+      return ok;
+    });
+    // The parser pauses between its batches. Whenever it does, the list is
+    // the old one or the new one, never a part of the new one.
+    let turns = 0;
+    while (!done) {
+      const old = deny.match("npm", { name: "left-pad" }) !== null;
+      const first = deny.match("npm", { name: "pkg-0" }) !== null;
+      const last = deny.match("npm", { name: "pkg-11999" }) !== null;
+      expect(first).toBe(!old);
+      expect(last).toBe(!old);
+      turns++;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(await reloading).toBe(true);
+    expect(turns).toBeGreaterThan(2);
+    expect(deny.sizes.object).toBe(12_000);
+    expect(deny.match("npm", { name: "left-pad" })).toBeNull();
   });
 
   test("reloads do not overlap: a call made during a reload joins it", async () => {
@@ -974,25 +1309,33 @@ describe("deny object", () => {
     }
     const storage = new WatchedStorage();
     storage.deny = "";
-    const t = app(up().url, { storage, env: { BUNTEN_DENY_OBJECT: DENY_KEY, BUNTEN_DENY_REFRESH: "5ms" } });
-    await t.app.policy.start();
-    storage.deny = "npm:left-pad\n";
-    // The startup read was the first; the timer makes the second and the third.
-    // Reloads do not overlap, so the third read starts only after the second
-    // reload has finished and applied what it read.
-    await third.promise;
-    expect((await t.get("/npm/left-pad")).status).toBe(403);
-    t.app.policy.stop();
+    // The configuration allows no interval under a second; the list itself takes any.
+    const deny = new DenyList({ fixed: [], storage, key: DENY_KEY, metrics: new Metrics(), now: () => T0 });
+    await deny.load();
+    deny.start(5);
+    try {
+      storage.deny = "npm:left-pad\n";
+      // The startup read was the first; the timer makes the second and the third.
+      // Reloads do not overlap, so the third read starts only after the second
+      // reload has finished and applied what it read.
+      await third.promise;
+      expect(deny.match("npm", { name: "left-pad" })).toBe("npm:left-pad");
+    } finally {
+      deny.stop();
+    }
   });
 
   test("a read that stalls ends at the time limit, and the next reload works", async () => {
     let stall: "no" | "get" | "body" = "no";
     const cancelled = Promise.withResolvers<void>();
+    const hung = Promise.withResolvers<StoredObject | null>();
+    let gets = 0;
     const storage: Pick<MemoryStorage, "kind" | "get" | "putIfAbsent"> = {
       kind: "memory",
       putIfAbsent: async () => false,
       async get() {
-        if (stall === "get") return new Promise<never>(() => {});
+        gets++;
+        if (stall === "get") return hung.promise;
         if (stall === "body") {
           return {
             size: 100,
@@ -1022,13 +1365,28 @@ describe("deny object", () => {
     expect(await deny.reload()).toBe(false);
     expect(lines(error)[0]).toMatch(/the read took longer than 20ms/);
 
+    // The call to the backend is still open. No second one is put on top of
+    // it: each reload until it ends is a failed reload, without a read.
+    stall = "no";
+    expect(await deny.reload()).toBe(false);
+    expect(await deny.reload()).toBe(false);
+    expect(gets).toBe(2);
+    expect(lines(error).length).toBe(2);
+    expect(lines(error)[1]).toMatch(/the read before this one has not ended/);
+    expect(metrics.denyReloadFailures.get({})).toBe(3);
+    // What the late call brings is not applied: it was given up.
+    hung.resolve({ body: new Blob(["npm:is-even\n"]), size: 12 });
+    await Bun.sleep(0);
+    expect(deny.match("npm", { name: "is-even" })).toBeNull();
+
     // A body that stops halfway is not applied as if it were the whole object.
     stall = "body";
     expect(await deny.reload()).toBe(false);
     await cancelled.promise;
+    expect(gets).toBe(3);
     expect(deny.match("npm", { name: "is-odd" })).toBeNull();
     expect(deny.match("npm", { name: "left-pad" })).toBe("npm:left-pad");
-    expect(metrics.denyReloadFailures.get({})).toBe(2);
+    expect(metrics.denyReloadFailures.get({})).toBe(4);
 
     opts.readTimeoutMs = 600_000;
     stall = "no";
@@ -1462,6 +1820,49 @@ describe("minimum release age", () => {
     gate.resolve();
     expect((await blocker).status).toBe(200);
     expect((await t.get(`/npm${TARBALL}`)).status).toBe(200);
+  });
+
+  test("audit mode never refuses: a fallback that cannot be fetched is logged and counted, and the fill goes on", async () => {
+    let fullDown = true;
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const reg = npmRegistry("foo", () => ({ "1.2.3": {}, "1.2.4": {} }));
+    const up = upstream(async (req, path) => {
+      if (path === "/blocker") {
+        reached.resolve();
+        await gate.promise;
+        return Response.json({});
+      }
+      if (path === "/foo" && req.headers.get("accept") === FULL && fullDown) return new Response("boom", { status: 500 });
+      return fetch(new Request(reg.url + path, { headers: req.headers }));
+    });
+    const t = app(up.url, {
+      env: { ...AGE, BUNTEN_MIN_RELEASE_AGE_MODE: "audit", BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES: "1", BUNTEN_MUTABLE_FETCH_QUEUE: "0" },
+    });
+
+    // The full metadata cannot be fetched: 502 in enforce mode.
+    const r = await t.get(`/npm${TARBALL}`);
+    expect(r.status).toBe(200);
+    expect(new Uint8Array(await r.arrayBuffer())).toEqual(tgz);
+    expect(t.storage.has(KEY)).toBe(true);
+    expect(decisions(t, "npm", "min_release_age", "audit")).toBe(1);
+
+    // No capacity to fetch it: 503 in enforce mode.
+    fullDown = false;
+    const blocker = t.get("/npm/blocker");
+    await reached.promise;
+    const r2 = await t.get("/npm/foo/-/foo-1.2.4.tgz");
+    expect(r2.status).toBe(200);
+    expect(new Uint8Array(await r2.arrayBuffer())).toEqual(tgz);
+    expect(decisions(t, "npm", "min_release_age", "audit")).toBe(2);
+    expect(decisions(t, "npm", "min_release_age", "enforce")).toBe(0);
+    expect(t.app.metrics.overloadRejections.get({ ecosystem: "npm", class: "immutable" })).toBe(0);
+    expect(lines(warn)).toEqual([
+      "[bunten] policy min_release_age (audit): npm:foo@1.2.3: release time unavailable (package metadata unavailable); the minimum release age is 7d",
+      "[bunten] policy min_release_age (audit): npm:foo@1.2.4: release time unavailable (no capacity to fetch the package metadata); the minimum release age is 7d",
+    ]);
+    gate.resolve();
+    expect((await blocker).status).toBe(200);
   });
 
   // ---- exclusions, audit mode, sharing

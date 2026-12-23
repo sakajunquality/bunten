@@ -13,7 +13,17 @@
  */
 
 import { safeSegments } from "../core/path.ts";
-import type { Adapter, DigestAlgorithm, DigestResolver, ExpectedDigest, ReleaseTime, ReleaseTimeResolver, Route, RuleGrammar } from "../core/types.ts";
+import type {
+  Adapter,
+  CachedResponse,
+  DigestAlgorithm,
+  DigestResolver,
+  ExpectedDigest,
+  ReleaseTime,
+  ReleaseTimeResolver,
+  Route,
+  RuleGrammar,
+} from "../core/types.ts";
 
 const NAME_RE = /^[A-Za-z0-9~][A-Za-z0-9._~-]*$/;
 const SCOPE_RE = /^@[A-Za-z0-9~][A-Za-z0-9._~-]*$/;
@@ -179,6 +189,7 @@ interface PackageDoc {
  * one, whatever the file name says.
  */
 function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
+  const want = decodePath(tarballPath);
   return async (ctx) => {
     let last: ExpectedDigest = { ok: false, reason: "package metadata unavailable" };
     for (const forceRefresh of [false, true]) {
@@ -188,6 +199,8 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
         { forceRefresh },
       );
       if (!meta) continue;
+      const known = lookups.get(meta)?.get(want);
+      if (known) return known;
       let doc: PackageDoc;
       try {
         doc = JSON.parse(new TextDecoder().decode(meta.body)) as PackageDoc;
@@ -195,17 +208,31 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
         last = { ok: false, reason: "package metadata is not valid JSON" };
         continue;
       }
-      const found = findVersion(doc, tarballPath);
+      const found = findVersion(doc, want);
       if (!found) {
         last = { ok: false, reason: `no version in metadata has dist.tarball path ${tarballPath}` };
         continue;
       }
       const digest = expectedDigestOf(found.dist);
-      return digest.ok ? { ...digest, release: { version: found.version } } : digest;
+      const result: ExpectedDigest = digest.ok ? { ...digest, release: { version: found.version } } : digest;
+      let made = lookups.get(meta);
+      if (!made) lookups.set(meta, (made = new Map()));
+      made.set(want, result);
+      return result;
     }
     return last;
   };
 }
+
+/**
+ * Lookups already made in a cached metadata document, by decoded tarball
+ * path. With a deny rule for a version of a package, each of its tarballs is
+ * looked up on every request, stored or not; without this, each request
+ * would parse the whole document. Only a tarball that the document lists is
+ * remembered, so a document holds no more entries than it has versions, and
+ * they go when the document leaves the cache.
+ */
+const lookups = new WeakMap<CachedResponse, Map<string, ExpectedDigest>>();
 
 /**
  * Resolver for the publish time of a version: `time[<version>]` of the full
@@ -253,10 +280,9 @@ function decodePath(p: string): string {
  * policy decisions, log lines and response bodies, and upstream metadata is
  * not trusted to keep it clean.
  */
-function findVersion(doc: PackageDoc, tarballPath: string): { version: string; dist: Dist } | null {
+function findVersion(doc: PackageDoc, want: string): { version: string; dist: Dist } | null {
   const versions = ownValue(doc, "versions");
   if (typeof versions !== "object" || versions === null || Array.isArray(versions)) return null;
-  const want = decodePath(tarballPath);
   for (const [version, v] of Object.entries(versions as NonNullable<PackageDoc["versions"]>)) {
     const t = v?.dist?.tarball;
     if (typeof t !== "string" || !VERSION_RE.test(version) || version.length > MAX_VERSION_LENGTH) continue;

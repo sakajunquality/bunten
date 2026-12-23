@@ -69,7 +69,10 @@ Other behaviour:
   publishes checksums or signatures.
 - **The policy is asked first.** Before bunten reads storage or contacts
   upstream for a request, it checks the package name and version against the
-  deny list and the private names. See [Policy](#policy).
+  deny list and the private names. For an npm tarball of a package that has
+  deny rules for versions, it first asks the registry metadata which version
+  the file belongs to. After a fill, the deny list is looked at once more
+  before the object is served. See [Policy](#policy).
 
 ### How an immutable miss works
 
@@ -82,9 +85,7 @@ Other behaviour:
    downloaded. A download that has started is always finished and stored.
 3. **Expected digest.** For npm tarballs, the digest is resolved from metadata
    before anything is downloaded. The same metadata entry names the version
-   the tarball belongs to. If a deny rule of the [policy](#policy) covers that
-   version, the fill ends here with `403` and upstream is not asked for the
-   tarball.
+   the tarball belongs to.
 4. **Minimum release age.** If one is set, it is checked when the upstream
    response for an npm tarball arrives, on its `Last-Modified` header. A
    version that is too young ends the fill with `403`. The body is not read
@@ -99,7 +100,9 @@ Other behaviour:
    fails, the client gets 502; bunten never serves from the spool.
 6. **Serve from storage.** Every waiting request reads the object back from
    storage. If another pod won the put race, they get the winner's bytes. If
-   the object is gone on read-back, the client gets 502.
+   the object is gone on read-back, the client gets 502. Before that, each
+   waiting request is checked against the deny list once more: a rule that
+   arrived during the fill answers `403`, and the object stays stored.
 
 The client waits for the full download and check before the first byte
 arrives. The spool files of a running bunten use at most
@@ -292,9 +295,10 @@ these counters and gauges:
 - `bunten_overload_rejections_total{ecosystem,class}`: requests answered 503
   because a fetch queue or a byte budget was full
 - `bunten_policy_decisions_total{ecosystem,policy=deny|min_release_age|private,mode=enforce|audit}`:
-  refusals (`enforce`) and would-be refusals (`audit`). A decision made in the
-  request path is counted per request. A decision made during a fill is
-  counted once per fill, however many requests wait for it
+  refusals (`enforce`) and would-be refusals (`audit`). A decision of the deny
+  list or the private names is counted once per request. A decision of the
+  minimum release age is counted once per fill, however many requests wait
+  for it
 - `bunten_deny_reload_failures_total`: reloads of the deny object that failed
 - `bunten_deny_rules{source=config|object}` (gauge): deny rules in force
 - `bunten_deny_last_load_timestamp_seconds` (gauge): when the deny object was
@@ -430,7 +434,12 @@ Rules come from two places, and both are in force together:
   a restart.
 
 **Writing the deny object.** It is UTF-8 text with one rule per line. `#`
-starts a comment and blank lines are ignored. It may be at most 16MiB.
+starts a comment and blank lines are ignored. It may be at most 16MiB and
+hold at most 500,000 rules. The limits bound memory: in a measurement with Bun
+1.5.0, a rule grew the process by 250 to 550 bytes, depending on its kind (a
+version rule for a scoped package costs the most). So a list of 500,000 rules
+takes 120 to 270MB. While a changed list is read, the old one and the new one
+are both in memory. A list of a few thousand rules takes a few megabytes.
 
 ```
 # policy/deny.txt
@@ -465,9 +474,14 @@ the object.
   line stops startup. So with a deny object, bunten starts only when storage
   and its credentials work. Without one it starts either way.
 - On a reload, the object is applied whole or not at all. If it cannot be
-  read, is too large, or holds an invalid line, bunten keeps the last good
-  list, logs the reason and counts the failure in
-  `bunten_deny_reload_failures_total`.
+  read, is too large, holds too many rules or holds an invalid line, bunten
+  keeps the last good list and counts the failure in
+  `bunten_deny_reload_failures_total`. It logs the reason once, and again
+  only when the reason changes or after a reload has worked in between. So a
+  failure that lasts is one log line and a rising counter.
+- A read may take 30 seconds. After that the reload has failed. While the
+  storage backend has still not answered that read, bunten starts no other:
+  each interval until then is a failed reload.
 - An object that was there and is now missing is treated the same way: the
   last list stays. A deletion by mistake does not lift every block. To remove
   every rule, write an empty object.
@@ -477,15 +491,36 @@ the object.
 - Alert on `bunten_deny_reload_failures_total`, or on
   `bunten_deny_last_load_timestamp_seconds` falling behind.
 
-**npm tarballs are checked twice.** The request-path check uses the version
-in the file name (`left-pad-1.3.0.tgz`). When a tarball is filled, bunten also
-knows the version the registry metadata gives that file, and refuses the fill
-if a rule covers that version. See [Limits](#limits) for the one case this
-leaves open.
+**A version rule for npm follows the registry metadata, not the file name.**
+A tarball is normally named `<name>-<version>.tgz`, but nothing forces a
+registry to name it so. When the deny list has a rule for any version of a
+package, bunten looks up every tarball request for that package in the
+package metadata first, stored or not, and checks the rule on the version
+that the metadata gives the file. So `npm:foo@1.2.3` also stops
+`/npm/foo/-/release.tgz` if that file belongs to 1.2.3, for `GET`, `HEAD` and
+conditional requests alike.
+
+- **What it costs.** For a package with version rules, one fetch of the
+  abbreviated metadata per `BUNTEN_MUTABLE_TTL` and pod. Requests in between
+  use the cached copy. Packages without version rules pay nothing.
+- **If the metadata cannot tell the version, the request is refused.** This
+  happens when the metadata cannot be fetched and no cached copy is left
+  (`502`, or `503` when there is no capacity to fetch it), and when the
+  metadata does not list the file, for example after the version was
+  unpublished (`502`). This holds for stored tarballs too: for a package with
+  version rules, bunten no longer serves from storage while the registry
+  metadata is out of reach. A package rule (`npm:foo`) needs no metadata.
+
+**A rule that arrives during a fill.** The deny list is looked at when a
+request arrives and again after the fill it waited for, for every request
+that waited. If a rule has arrived in between, the request gets `403`. The
+fill itself is finished, and the object stays in storage; it is refused at
+request time from then on.
 
 **Audit mode.** With `BUNTEN_DENY_MODE=audit` nothing is refused. Each request
-that a rule covers is logged and counted with `mode="audit"`. Use it to see
-what a list would stop before you enforce it.
+that a rule covers is logged and counted once with `mode="audit"`. A request
+whose version the metadata cannot tell is logged and counted too, and goes
+on. Use it to see what a list would stop before you enforce it.
 
 ### Minimum release age
 
@@ -535,8 +570,10 @@ npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
   the check: your own public packages (`npm:@acme-oss/*`), or one version that
   carries an urgent fix (`npm:foo@1.2.4`). They are asked first: for an
   excluded version bunten looks at no time at all.
-- **Audit mode.** With `BUNTEN_MIN_RELEASE_AGE_MODE=audit` a too-young version
-  is logged and counted, then filled and stored as usual.
+- **Audit mode.** With `BUNTEN_MIN_RELEASE_AGE_MODE=audit` nothing is
+  refused. A too-young version is logged and counted, then filled and stored
+  as usual. So is a version whose fallback metadata cannot be fetched
+  ("release time unavailable"), which enforce mode answers `502` or `503`.
 - **There is no fallback to an older version.** Metadata still lists the new
   version. A lockfile that points at a too-new version fails the install. An
   install without a lockfile resolves to the newest version and fails too.
@@ -668,9 +705,8 @@ you want it gone.
 - **A presigned URL stays valid until it expires.** In `redirect` serve mode,
   a URL handed out before the rule arrived still works for up to
   `BUNTEN_PRESIGN_TTL`.
-- **A rule takes up to one refresh interval to arrive.** A fill that is
-  already running when it arrives is finished and served to the requests
-  waiting for it.
+- **A rule takes up to one refresh interval to arrive.** A response that is
+  already being sent when it arrives is finished.
 - **The policy binds only runners that cannot reach the registries
   directly.** It is enforcement only if egress from the runners is restricted
   to bunten. Clients that take tarball URLs from metadata bypass it without
@@ -678,11 +714,10 @@ you want it gone.
   from `registry.npmjs.org` (see [Usage](#usage)). With Bun 1.5.0, `bun add`
   of a denied version succeeded for this reason, while `bun install
   --frozen-lockfile` got the `403`.
-- **A version rule finds a cached npm tarball by its file name.** If the
-  registry gave a version a tarball that is not named
-  `<name>-<version>.tgz`, a version rule stops it only when it is filled. Once
-  it is stored, only a package rule stops it. `registry.npmjs.org` normally
-  names tarballs after the version; another upstream may not.
+- **A version rule for npm depends on the registry metadata.** It is checked
+  on the version that the metadata gives a tarball. For a package with
+  version rules, a tarball is refused while the metadata is out of reach or
+  no longer lists it, even if it is stored. See [Deny list](#deny-list).
 - **A version rule stops one version string.** In Go the same commit can be
   asked for under a pseudo-version. Deny the module if that matters.
 - **Private names stop lookups that tools make on their own.** They do not
@@ -737,8 +772,8 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_SPOOL_MAX_BYTES` | `2GiB` | Disk for all spool files that exist at one time (then 503 + `Retry-After`). At least `BUNTEN_MAX_OBJECT_BYTES`; the default grows to that value |
 | `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
 | `BUNTEN_DENY` | – | Deny [rules](#rules), comma-separated. A request they cover is answered 403. An invalid rule stops startup |
-| `BUNTEN_DENY_OBJECT` | – | Storage key of a text object with more deny rules, one per line, such as `policy/deny.txt`. Read at startup and on every refresh. Its first segment must not be `npm`, `go` or `github` |
-| `BUNTEN_DENY_REFRESH` | `1m` | How often the deny object is read again. Greater than 0, at most `1d` |
+| `BUNTEN_DENY_OBJECT` | – | Storage key of a text object with more deny rules, one per line, such as `policy/deny.txt`. Read at startup and on every refresh. At most 16MiB and 500,000 rules. Its first segment must not be `npm`, `go` or `github` |
+| `BUNTEN_DENY_REFRESH` | `1m` | How often the deny object is read again. At least `1s`, at most `1d` |
 | `BUNTEN_DENY_MODE` | `enforce` | `enforce` refuses. `audit` logs and counts what would be refused, and serves it |
 | `BUNTEN_MIN_RELEASE_AGE` | `0` (off) | Minimum age of an npm version when its tarball is filled, such as `7d`. A younger version is answered 403 and not stored. A number without a unit is refused, except `0` |
 | `BUNTEN_MIN_RELEASE_AGE_EXCLUDE` | – | npm rules, comma-separated, that skip the age check |

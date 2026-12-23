@@ -179,6 +179,8 @@ function policyMode(name: string, s: string): PolicyMode {
 }
 
 const MAX_DENY_REFRESH_MS = 86_400_000;
+/** Each reload is a read of the object from storage: a shorter interval would hammer the backend. */
+const MIN_DENY_REFRESH_MS = 1000;
 
 /**
  * The minimum release age. A number without a unit is refused unless it is 0:
@@ -250,8 +252,8 @@ export function loadConfig(env: Env = process.env): Config {
   const denyObject = opt("BUNTEN_DENY_OBJECT");
   const denyRefreshMs = parseDuration(get("BUNTEN_DENY_REFRESH", "1m"));
   // The upper bound keeps the value far below what a timer can hold.
-  if (denyRefreshMs < 1 || denyRefreshMs > MAX_DENY_REFRESH_MS) {
-    throw new Error(`BUNTEN_DENY_REFRESH must be greater than 0 and at most 1d (got ${get("BUNTEN_DENY_REFRESH", "1m")})`);
+  if (denyRefreshMs < MIN_DENY_REFRESH_MS || denyRefreshMs > MAX_DENY_REFRESH_MS) {
+    throw new Error(`BUNTEN_DENY_REFRESH must be at least 1s and at most 1d (got ${get("BUNTEN_DENY_REFRESH", "1m")})`);
   }
   const policy: PolicyConfig = {
     deny: rules("BUNTEN_DENY", get("BUNTEN_DENY", "")),

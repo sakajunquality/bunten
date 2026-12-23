@@ -3,7 +3,9 @@
  *
  * - Deny list: packages and versions that are answered 403. Rules come from
  *   configuration and from a text object in storage that is read again on a
- *   timer, so a rule added there stops an object that is already cached.
+ *   timer, so a rule added there stops an object that is already cached. It
+ *   is looked at when a request arrives and again after a fill, and a version
+ *   rule is checked on the version the upstream metadata gives an object.
  * - Private names: names that are answered 404 and never looked up upstream.
  * - Minimum release age (npm): a version younger than the limit is not filled.
  *
@@ -32,6 +34,14 @@ export type Ecosystem = keyof typeof GRAMMARS;
 const MAX_RULE_LENGTH = 2048;
 /** Largest deny object read. A larger one is an error, never a truncated list. */
 export const MAX_DENY_OBJECT_BYTES = 16 * 1024 * 1024;
+/**
+ * Most rules a deny object may hold. The byte cap alone does not bound
+ * memory: a rule can be a few bytes in the object, and takes 100 to 220 bytes
+ * of heap in the set (the process grows by about twice that).
+ */
+export const MAX_DENY_RULES = 500_000;
+/** A deny object is parsed this many lines at a time, so that a long list does not hold up requests. */
+const PARSE_BATCH_LINES = 5000;
 /** Time limit for one read of the deny object, so that a stalled read cannot stop every later reload. */
 const DENY_READ_TIMEOUT_MS = 30_000;
 /** Policy log lines are capped at LOG_BURST per LOG_WINDOW_MS: a refusal costs a client almost nothing to cause. */
@@ -67,6 +77,8 @@ export interface Rule {
   text: string;
   /** For a prefix rule, the number of "/"-separated segments in the prefix; otherwise 0. */
   depth: number;
+  /** For a version rule, the canonical text of the package it is about (`<ecosystem>:<name>`); otherwise "". */
+  pkg: string;
 }
 
 /** Why a rule is invalid. `reason` does not repeat the rule's text. */
@@ -110,34 +122,13 @@ export function parseRule(text: string): Rule {
     const prefix = name.slice(0, -2);
     if (version !== undefined) throw bad("a prefix rule cannot have a version");
     if (!grammar.prefix(prefix)) throw bad(`${JSON.stringify(prefix)} is not a ${eco} name prefix`);
-    return { ecosystem: eco, kind: "prefix", text: `${eco}:${foldName(eco, prefix)}/*`, depth: prefix.split("/").length };
+    return { ecosystem: eco, kind: "prefix", text: `${eco}:${foldName(eco, prefix)}/*`, depth: prefix.split("/").length, pkg: "" };
   }
   if (!grammar.name(name)) throw bad(`${JSON.stringify(name)} is not a ${eco} name`);
   const base = `${eco}:${foldName(eco, name)}`;
-  if (version === undefined) return { ecosystem: eco, kind: "name", text: base, depth: 0 };
+  if (version === undefined) return { ecosystem: eco, kind: "name", text: base, depth: 0, pkg: "" };
   if (!grammar.version(version)) throw bad(`${JSON.stringify(version)} is not a ${eco} version`);
-  return { ecosystem: eco, kind: "version", text: `${base}@${foldVersion(eco, version)}`, depth: 0 };
-}
-
-/**
- * Parse the text of a deny object: one rule per line, "#" starts a comment,
- * blank lines are ignored. Throws on the first invalid line, naming its number.
- */
-export function parseRuleLines(text: string): Rule[] {
-  const rules: Rule[] = [];
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const hash = line.indexOf("#");
-    const entry = (hash === -1 ? line : line.slice(0, hash)).trim();
-    if (entry === "") continue;
-    try {
-      rules.push(parseRule(entry));
-    } catch (e) {
-      throw new Error(`line ${i + 1}: ${errMsg(e)}`);
-    }
-  }
-  return rules;
+  return { ecosystem: eco, kind: "version", text: `${base}@${foldVersion(eco, version)}`, depth: 0, pkg: base };
 }
 
 /**
@@ -147,6 +138,8 @@ export function parseRuleLines(text: string): Rule[] {
  */
 export class RuleSet {
   private readonly rules = new Set<string>();
+  /** The packages that have a version rule, as `<ecosystem>:<name>`. */
+  private readonly versioned = new Set<string>();
   /** Segments in the longest prefix rule: no lookup needs to walk further into a name. */
   private maxPrefixDepth = 0;
 
@@ -156,9 +149,60 @@ export class RuleSet {
     return set;
   }
 
+  /**
+   * Parse the bytes of a deny object: UTF-8, one rule per line, "#" starts a
+   * comment, blank lines are ignored. Throws on the first invalid line, naming
+   * its number, and on more than `maxRules` rules.
+   *
+   * The object is read line by line straight into the set: no copy of the
+   * whole text, no list of lines and no list of rules is built, so the memory
+   * taken is that of the set. The work is done in batches with a pause in
+   * between; nothing sees the set before it is complete.
+   */
+  static async fromLines(bytes: Uint8Array, maxRules = Number.POSITIVE_INFINITY): Promise<RuleSet> {
+    const set = new RuleSet();
+    // The byte order mark some editors write is kept by the decoder and goes away with the other white space.
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let start = 0;
+    for (let n = 1; start < bytes.length; n++) {
+      let end = bytes.indexOf(0x0a, start);
+      if (end === -1) end = bytes.length;
+      if (end > start) {
+        let line: string;
+        try {
+          line = decoder.decode(bytes.subarray(start, end));
+        } catch {
+          throw new Error(`line ${n}: not valid UTF-8`);
+        }
+        const hash = line.indexOf("#");
+        const entry = (hash === -1 ? line : line.slice(0, hash)).trim();
+        if (entry !== "") {
+          try {
+            set.add(parseRule(entry));
+          } catch (e) {
+            throw new Error(`line ${n}: ${errMsg(e)}`);
+          }
+          if (set.size > maxRules) throw new Error(`the object holds more than ${maxRules} rules`);
+        }
+      }
+      start = end + 1;
+      if (n % PARSE_BATCH_LINES === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    return set;
+  }
+
   add(rule: Rule): void {
     this.rules.add(rule.text);
+    if (rule.kind === "version") this.versioned.add(rule.pkg);
     if (rule.depth > this.maxPrefixDepth) this.maxPrefixDepth = rule.depth;
+  }
+
+  /**
+   * Whether any version rule names this package. One lookup: a request about
+   * a package without version rules pays nothing more for them.
+   */
+  hasVersionRules(ecosystem: string, name: string): boolean {
+    return this.versioned.size > 0 && this.versioned.has(`${ecosystem}:${foldName(ecosystem, name)}`);
   }
 
   get size(): number {
@@ -218,8 +262,11 @@ export class DenyList {
   private seen = false;
   /** False until the object has been read once. Without an object, always true. */
   private loaded: boolean;
-  private failing = false;
+  /** Why the last reload failed, or null if it worked. A failure that repeats is logged once. */
+  private failure: string | null = null;
   private inflight: Promise<boolean> | null = null;
+  /** True while a call to the storage backend for the object has not ended, even past its time limit. */
+  private reading = false;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly opts: DenyListOptions) {
@@ -247,6 +294,10 @@ export class DenyList {
     return this.fixed.matchVersion(ecosystem, name, version) ?? this.fromObject.matchVersion(ecosystem, name, version);
   }
 
+  hasVersionRules(ecosystem: string, name: string): boolean {
+    return this.fixed.hasVersionRules(ecosystem, name) || this.fromObject.hasVersionRules(ecosystem, name);
+  }
+
   /**
    * The first read, at startup. Rejects if the object cannot be read or holds
    * an invalid line: like any other configuration error, that stops startup.
@@ -266,7 +317,9 @@ export class DenyList {
 
   /**
    * Read the object again. Never rejects: on any failure the last good list
-   * stays in force and the failure is logged and counted. A call made while a
+   * stays in force and the failure is counted. It is logged when it is the
+   * first or differs from the one before: a failure that repeats every
+   * interval is one line, not one line per interval. A call made while a
    * reload is running joins it, so reloads never overlap. Resolves to whether
    * the list is now in step with the object.
    */
@@ -283,15 +336,19 @@ export class DenyList {
     try {
       const outcome = await this.sync(key);
       if (outcome === "changed") console.log(`[bunten] deny list reloaded: ${this.fromObject.size} rule(s) from ${key}`);
-      else if (this.failing) console.log(`[bunten] deny list reload works again (${key})`);
-      this.failing = false;
+      else if (this.failure !== null) console.log(`[bunten] deny list reload works again (${key})`);
+      this.failure = null;
       return true;
     } catch (e) {
-      this.failing = true;
       this.opts.metrics.denyReloadFailures.inc({});
-      console.error(
-        `[bunten] deny list reload failed (${key}): ${errMsg(e)}; keeping the last list (${this.fromObject.size} rule(s) from the object)`,
-      );
+      const reason = errMsg(e);
+      if (reason !== this.failure) {
+        console.error(
+          `[bunten] deny list reload failed (${key}): ${reason}; keeping the last list (${this.fromObject.size} rule(s) from the object). ` +
+            "This is logged again only when the reason changes; every failed reload is counted",
+        );
+      }
+      this.failure = reason;
       return false;
     }
   }
@@ -322,14 +379,8 @@ export class DenyList {
       const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
       outcome = digest === this.digest ? "unchanged" : "changed";
       if (outcome === "changed") {
-        let text: string;
-        try {
-          text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        } catch {
-          throw new Error("the object is not valid UTF-8");
-        }
         // Parsed completely before anything is replaced.
-        this.fromObject = RuleSet.of(parseRuleLines(text));
+        this.fromObject = await RuleSet.fromLines(bytes, MAX_DENY_RULES);
         this.digest = digest;
       }
     }
@@ -341,6 +392,9 @@ export class DenyList {
 
   /** The object's bytes, or null if it does not exist. Throws on a read error, an object over the cap and a read past the time limit. */
   private async read(key: string): Promise<Uint8Array | null> {
+    // A read that passed its time limit was given up, but the call to the
+    // backend may still be open. Another one is not put on top of it.
+    if (this.reading) throw new Error("the read before this one has not ended");
     const limit = this.opts.readTimeoutMs ?? DENY_READ_TIMEOUT_MS;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), limit);
@@ -356,13 +410,14 @@ export class DenyList {
         cancelBody(obj.body);
         throw deadline.signal.aborted ? late : tooLarge();
       }
-      const bytes = await readAll(obj.body, deadline.signal, late);
-      // A body that ends early without an error would be applied as a shorter list.
-      if (bytes.byteLength !== obj.size) throw new Error(`the read gave ${bytes.byteLength} of ${obj.size} bytes`);
-      return bytes;
+      return readAll(obj.body, obj.size, deadline.signal, late);
     })();
+    this.reading = true;
     // If the time limit wins the race, a later failure of the read has nobody left to report to.
-    work.catch(() => {});
+    const ended = () => {
+      this.reading = false;
+    };
+    work.then(ended, ended);
     try {
       return await Promise.race([work, timedOut]);
     } finally {
@@ -379,21 +434,26 @@ function cancelBody(body: StoredObject["body"]): void {
   if (body instanceof ReadableStream) body.cancel().catch(() => {});
 }
 
-/** Read a stored object into memory, failing above the size cap whatever size the backend announced. */
-async function readAll(body: StoredObject["body"], signal: AbortSignal, late: Error): Promise<Uint8Array> {
+/**
+ * Read a stored object of `size` bytes (at most the size cap) into memory:
+ * exactly that many bytes, in one buffer. A body that brings more is given up
+ * at once, whatever the backend goes on to send. One that ends early is an
+ * error too: it would be applied as a shorter list.
+ */
+async function readAll(body: StoredObject["body"], size: number, signal: AbortSignal, late: Error): Promise<Uint8Array> {
   const reader = (body instanceof ReadableStream ? body : (body.stream() as ReadableStream<Uint8Array>)).getReader();
   // Cancelling ends a read that is waiting for bytes.
   const stop = () => void reader.cancel().catch(() => {});
   signal.addEventListener("abort", stop, { once: true });
-  const chunks: Uint8Array[] = [];
+  const out = new Uint8Array(size);
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (total + value.byteLength > size) throw new Error(`the read gave more than the ${size} bytes the backend announced`);
+      out.set(value, total);
       total += value.byteLength;
-      if (total > MAX_DENY_OBJECT_BYTES) throw tooLarge();
-      chunks.push(value);
     }
   } catch (e) {
     await reader.cancel().catch(() => {});
@@ -403,12 +463,7 @@ async function readAll(body: StoredObject["body"], signal: AbortSignal, late: Er
   }
   // A cancelled read ends like a complete one: what arrived is not the whole object.
   if (signal.aborted) throw late;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
+  if (total !== size) throw new Error(`the read gave ${total} of ${size} bytes`);
   return out;
 }
 
@@ -439,12 +494,35 @@ export interface Verdict {
 }
 
 /** The part of the policy the engine asks while it fills an immutable object. */
+/**
+ * The part of the policy the engine asks about an immutable object.
+ *
+ * `request` stands for one client request (any object that lives as long as
+ * the request does). The deny list is looked at up to three times for a
+ * request; a decision is counted and logged once.
+ */
 export interface FillPolicy {
   /**
-   * Called once the metadata has named the version, before upstream is asked
-   * for the object. Returns the reason the fill is refused, or null.
+   * Whether the object's version has to be looked up in the metadata before
+   * the object is served, stored or not: true when a deny rule names a version
+   * of this package. The file name of an object does not have to show its
+   * version, so the rule is checked on the version the metadata gives it.
    */
-  checkFill(ecosystem: string, subject: Subject, release: Release): string | null;
+  needsVersion(ecosystem: string, subject: Subject, request: object): boolean;
+  /** The deny list's answer for the version the metadata gives the object: the reason it is refused, or null. */
+  checkVersion(ecosystem: string, subject: Subject, release: Release, request: object): string | null;
+  /**
+   * The metadata did not tell the object's version, for `reason`. Returns why
+   * the request is refused (the deny list fails closed), or null where it is
+   * not to be refused.
+   */
+  versionUnknown(ecosystem: string, subject: Subject, reason: string, request: object): string | null;
+  /**
+   * A second look at the deny list after a fill, before the object goes to a
+   * client: a rule may have arrived while the fill was queued or running.
+   * `release` is the version the fill's metadata named, if any.
+   */
+  recheck(ecosystem: string, subject: Subject, release: Release | undefined, request: object): string | null;
   /**
    * Whether the age of this version has to be checked. False when no minimum
    * age applies or an exclusion covers the version: the caller then spends
@@ -458,6 +536,11 @@ export interface FillPolicy {
    * refused, or null.
    */
   checkAge(ecosystem: string, subject: Subject, release: Release, publishedAt: number | null): string | null;
+  /**
+   * No publish time could be looked up at all, for `reason` (the metadata
+   * could not be fetched). Returns whether the fill has to stop.
+   */
+  ageUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean;
 }
 
 export interface PolicyDeps {
@@ -473,6 +556,8 @@ export class Policy implements FillPolicy {
   private readonly metrics: Metrics;
   private readonly now: () => number;
   private readonly log: LogLimiter;
+  /** The requests a deny decision has been counted and logged for: one decision a request, however often the list is looked at. */
+  private readonly reported = new WeakSet<object>();
 
   constructor(
     private readonly cfg: PolicyConfig,
@@ -504,18 +589,16 @@ export class Policy implements FillPolicy {
    * storage read, no upstream request. Deny comes first, so a name that is
    * both denied and private is answered 403.
    */
-  check(ecosystem: string, subject: Subject | undefined): Verdict | null {
+  check(ecosystem: string, subject: Subject | undefined, request: object): Verdict | null {
     if (subject === undefined) return null;
     // Fail closed: with a deny object configured and not read yet, the list
     // is incomplete and nothing that a rule could cover is served.
     if (!this.deny.ready) return { status: 503, message: "service unavailable: the deny list is not loaded yet" };
 
-    const text = subjectText(ecosystem, subject);
     const rule = this.deny.match(ecosystem, subject);
     if (rule !== null) {
-      const line = `${text} is denied by rule ${rule}`;
-      this.decided(ecosystem, "deny", this.cfg.denyMode, line);
-      if (this.cfg.denyMode === "enforce") return { status: 403, message: line };
+      const refusal = this.denied(ecosystem, `${subjectText(ecosystem, subject)} is denied by rule ${rule}`, request);
+      if (refusal !== null) return { status: 403, message: refusal };
     }
     // 404, not 403: with GOPROXY=<bunten>,direct the go command moves on to the
     // next source only after 404 or 410, and that is what a private module needs.
@@ -526,15 +609,44 @@ export class Policy implements FillPolicy {
     return null;
   }
 
-  checkFill(ecosystem: string, subject: Subject, release: Release): string | null {
-    // The request path has checked the name and the version the file name
-    // shows. The metadata's version is the authoritative one: check it when
-    // it is another, or when the file name showed none.
-    if (subject.version !== undefined && foldVersion(ecosystem, subject.version) === foldVersion(ecosystem, release.version)) return null;
+  needsVersion(ecosystem: string, subject: Subject, request: object): boolean {
+    // A request that a rule has already been reported for is in audit mode
+    // (in enforce mode it was refused): there is nothing more to say about it.
+    return this.deny.hasVersionRules(ecosystem, subject.name) && !this.reported.has(request);
+  }
+
+  checkVersion(ecosystem: string, subject: Subject, release: Release, request: object): string | null {
     const rule = this.deny.matchVersion(ecosystem, subject.name, release.version);
     if (rule === null) return null;
-    const line = `${subjectText(ecosystem, { name: subject.name, version: release.version })} is denied by rule ${rule}`;
-    this.decided(ecosystem, "deny", this.cfg.denyMode, line);
+    return this.denied(ecosystem, `${subjectText(ecosystem, { name: subject.name, version: release.version })} is denied by rule ${rule}`, request);
+  }
+
+  versionUnknown(ecosystem: string, subject: Subject, reason: string, request: object): string | null {
+    const line = `${subjectText(ecosystem, { name: subject.name })} has deny rules for versions, and the version of this file is unknown: ${reason}`;
+    if (this.cfg.denyMode === "audit") return this.denied(ecosystem, line, request);
+    // Fail closed. Not a decision of the deny list: no rule matched, and the answer is a gateway error.
+    this.log.warn(`[bunten] policy: ${line}`);
+    return line;
+  }
+
+  recheck(ecosystem: string, subject: Subject, release: Release | undefined, request: object): string | null {
+    if (this.reported.has(request)) return null;
+    let about = subject;
+    let rule = this.deny.match(ecosystem, subject);
+    if (rule === null && release !== undefined) {
+      about = { name: subject.name, version: release.version };
+      rule = this.deny.matchVersion(ecosystem, subject.name, release.version);
+    }
+    if (rule === null) return null;
+    return this.denied(ecosystem, `${subjectText(ecosystem, about)} is denied by rule ${rule}`, request);
+  }
+
+  /** Count and log a deny decision, once per request. Returns the line if the request is to be refused. */
+  private denied(ecosystem: string, line: string, request: object): string | null {
+    if (!this.reported.has(request)) {
+      this.reported.add(request);
+      this.decided(ecosystem, "deny", this.cfg.denyMode, line);
+    }
     return this.cfg.denyMode === "enforce" ? line : null;
   }
 
@@ -552,6 +664,15 @@ export class Policy implements FillPolicy {
     const line = `${problem}; the minimum release age is ${formatDuration(this.cfg.minReleaseAgeMs)}`;
     this.decided(ecosystem, "min_release_age", this.cfg.minReleaseAgeMode, line);
     return this.cfg.minReleaseAgeMode === "enforce" ? line : null;
+  }
+
+  ageUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean {
+    // Enforce mode fails closed, with the gateway error the caller gives.
+    if (this.cfg.minReleaseAgeMode === "enforce") return true;
+    // Audit mode never refuses: say what enforce mode would have stopped, and go on.
+    const text = subjectText(ecosystem, { name: subject.name, version: release.version });
+    this.decided(ecosystem, "min_release_age", "audit", `${text}: release time unavailable (${reason}); the minimum release age is ${formatDuration(this.cfg.minReleaseAgeMs)}`);
+    return false;
   }
 
   /** Why the version `text` names, published at `at`, is not old enough; null if it is. */
