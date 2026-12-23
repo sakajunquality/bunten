@@ -18,7 +18,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runs on main and on tags only. A pull request does not wait
+        # for a macOS runner; what ships is the Linux image.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
         bun: [1.5.0]
     runs-on: ${{ matrix.os }}
     steps:
