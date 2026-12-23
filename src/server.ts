@@ -56,6 +56,7 @@ export function createApp(config: Config, deps: AppDeps): App {
     maxConcurrentMutableFetches: config.maxConcurrentMutableFetches,
     maxMutableFetchQueue: config.mutableFetchQueue,
     mutableFetchBudgetBytes: config.mutableFetchBudgetBytes,
+    mutableStore: config.mutableStore,
     maxObjectBytes: config.maxObjectBytes,
     maxConcurrentFills: config.maxConcurrentFills,
     maxFillQueue: config.fillQueue,

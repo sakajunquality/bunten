@@ -32,7 +32,7 @@ path into one of four classes. Any path it does not recognise is denied.
 | Class         | Behaviour |
 | ------------- | --------- |
 | `immutable`   | Stored once in object storage and never overwritten. After that the object never goes upstream again. |
-| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). An expired copy is checked against upstream with its ETag and fetched again only if it changed. If upstream fails, bunten serves the expired copy (stale-if-error). |
+| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). An expired copy is checked against upstream with its ETag and fetched again only if it changed. If upstream fails, bunten serves the expired copy (stale-if-error). With S3 or Cloud Storage the body is also [kept in object storage](#shared-mutable-copies), so a new pod does not fetch it again. |
 | `passthrough` | Relayed and not cached. No route uses it yet. |
 | `deny`        | Returns 404. Only `GET` and `HEAD` are allowed anywhere; other methods get 405. |
 
@@ -57,6 +57,10 @@ Other behaviour:
   nothing, and the document is fetched in full. `Last-Modified` and
   `Cache-Control` of a 304 replace those of the copy. A copy without an ETag
   is fetched again in full.
+- **Shared mutable copies.** With S3 or Cloud Storage, a pod that holds no
+  copy of a document asks upstream with `HEAD` which ETag is current and
+  takes the body from object storage if another pod has stored it. See
+  [Shared mutable copies](#shared-mutable-copies).
 - **Negative caching.** Upstream 404/410 answers can be cached for a short
   time. This is on by default for Go (1 min), because `GOPROXY=<bunten>,direct`
   makes repeated misses common, and for GitHub release assets (1 min).
@@ -139,6 +143,51 @@ disconnected while it waited is not fetched. The two budgets cover fetching
 and the cache. They do not cover responses on their way to clients: a body
 being sent, cached or not, stays in memory until its client has received it,
 and neither their number nor that time is limited.
+
+### Shared mutable copies
+
+The in-memory LRU belongs to one process. Without more, every new pod fetches
+every package document again, and an install of a few hundred packages moves
+more bytes through the NAT gateway than the tarballs it saved. So a mutable
+body that came with an ETag is also written to object storage, and other pods
+read it from there.
+
+| A request finds | What happens | `x-bunten-cache` |
+| --------------- | ------------ | ---------------- |
+| A fresh copy in the LRU | Served from memory | `HIT` |
+| An expired copy in the LRU | `GET` with `If-None-Match`; a 304 keeps the copy | `REVALIDATED` |
+| No copy, and the current body is in storage | `HEAD` upstream for the ETag, then the body is read from storage | `STORED` |
+| No copy, and nothing stored for the current ETag | `HEAD`, then `GET` upstream; the body is written to storage | `MISS` |
+
+- **Upstream decides what is current.** Storage is never asked "what is the
+  latest": the key is made from the route key, upstream's ETag and the
+  encoding (`mutable/<ecosystem>/<sha256>`), so a body is found only for the
+  ETag upstream has just named. A pod with no copy still contacts upstream
+  once per document, for a `HEAD` that carries no body.
+- **Storage stays write-once.** A new version of a document has a new ETag
+  and so a new key. Nothing is overwritten and there is no pointer to update,
+  which is why the same `putIfAbsent` works on every backend. Old versions
+  stay in the bucket: give the prefix `mutable/` a lifecycle rule that
+  expires objects after some days.
+- **The write does not delay the response.** It runs after the response is
+  on its way, and its bytes are counted in
+  `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until it ends. With no room there, or
+  with 64 writes already under way, the write is skipped; a failed write is
+  logged and counted in `bunten_storage_errors_total`. The next pod that
+  fetches the document writes it.
+- **A stored body is checked like a fetched one.** A gzip body is decoded
+  once to see that it is whole and within `BUNTEN_MUTABLE_MAX_FETCH_BYTES`.
+  One that fails is not served; the document is fetched from upstream, and
+  the failure is logged and counted.
+- **It needs an upstream that answers `HEAD` with an ETag.** The npm
+  registry does. `proxy.golang.org` sends no ETag, so Go version lists are
+  not shared (they are a few hundred bytes). If the `HEAD` is answered with
+  anything but 200 and an ETag, bunten sends the `GET` it would have sent
+  without the store.
+- **Off for `fs` and `memory` by default.** There a second process does not
+  see the copies, and the `HEAD` would be an extra request for nothing.
+  `BUNTEN_MUTABLE_STORE=on` turns it on anyway, for example for an `fs`
+  directory on a volume that survives a restart.
 
 ### Route tables
 
@@ -328,12 +377,14 @@ docker run -p 8080:8080 -v bunten-data:/home/nonroot ghcr.io/sakajunquality/bunt
 these counters and gauges:
 
 - `bunten_requests_total{ecosystem,class,status}`
-- `bunten_cache_results_total{ecosystem,class,result=hit|miss|revalidated|stale|negative}`:
-  `revalidated` is an expired mutable copy that upstream confirmed with a 304
+- `bunten_cache_results_total{ecosystem,class,result=hit|miss|revalidated|stored|stale|negative}`:
+  `revalidated` is an expired mutable copy that upstream confirmed with a 304;
+  `stored` is a mutable body read from object storage for the ETag upstream named
 - `bunten_upstream_errors_total{ecosystem}`
 - `bunten_integrity_failures_total{ecosystem}`
 - `bunten_bytes_served_total{ecosystem,class}`
-- `bunten_storage_errors_total{ecosystem}`
+- `bunten_storage_errors_total{ecosystem}`: failed writes of verified
+  objects, and failed reads and writes of shared mutable copies
 - `bunten_overload_rejections_total{ecosystem,class}`: requests answered 503
   because a fetch queue or a byte budget was full
 - `bunten_policy_decisions_total{ecosystem,policy=deny|min_release_age|private,mode=enforce|audit}`:
@@ -812,6 +863,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES` | `16` | Concurrent mutable upstream fetches |
 | `BUNTEN_MUTABLE_FETCH_QUEUE` | `1024` | Mutable fetches that may wait for a slot (then stale copy or 503) |
 | `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` | `512MiB` | Memory for all mutable bodies being fetched at one time (then stale copy or 503). At least twice `BUNTEN_MUTABLE_MAX_FETCH_BYTES`; the default grows to that value |
+| `BUNTEN_MUTABLE_STORE` | `auto` | Also keep mutable bodies in object storage, [shared by all pods](#shared-mutable-copies). `auto` is on for `s3` and `gcs` and off for `fs` and `memory`; `on` and `off` set it whatever the backend |
 | `BUNTEN_MAX_OBJECT_BYTES` | `512MiB` | Largest immutable upstream body; spooled to disk, not memory |
 | `BUNTEN_MAX_CONCURRENT_FILLS` | `16` | Concurrent immutable downloads (fills) |
 | `BUNTEN_FILL_QUEUE` | `256` | Fills that may wait for a slot (then 503 + `Retry-After`) |
@@ -819,7 +871,7 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_SPOOL_MAX_BYTES` | `2GiB` | Disk for all spool files that exist at one time (then 503 + `Retry-After`). At least `BUNTEN_MAX_OBJECT_BYTES`; the default grows to that value |
 | `BUNTEN_UPSTREAM_TIMEOUT` | `60s` | Time limit for one upstream fetch: every redirect hop and the whole body download together. Raise it if large objects do not arrive in time |
 | `BUNTEN_DENY` | – | Deny [rules](#rules), comma-separated. A request they cover is answered 403. An invalid rule stops startup |
-| `BUNTEN_DENY_OBJECT` | – | Storage key of a text object with more deny rules, one per line, such as `policy/deny.txt`. Read at startup and on every refresh. At most 16MiB and 500,000 rules. Its first segment must not be `npm`, `go` or `github` |
+| `BUNTEN_DENY_OBJECT` | – | Storage key of a text object with more deny rules, one per line, such as `policy/deny.txt`. Read at startup and on every refresh. At most 16MiB and 500,000 rules. Its first segment must not be `npm`, `go`, `github` or `mutable` |
 | `BUNTEN_DENY_REFRESH` | `1m` | How often the deny object is read again. At least `1s`, at most `1d` |
 | `BUNTEN_DENY_MODE` | `enforce` | `enforce` refuses. `audit` logs and counts what would be refused, and serves it |
 | `BUNTEN_MIN_RELEASE_AGE` | `0` (off) | Minimum age of an npm version when its tarball is filled, such as `7d`. A younger version is answered 403 and not stored. A number without a unit is refused, except `0` |
@@ -961,7 +1013,9 @@ hostile:
 - **Cache keys never depend on raw client input.** The npm metadata variant
   comes from `Accept` but is reduced to exactly two values. `Accept-Encoding`
   does not affect keys.
-- **Write-once storage.** Once stored, an immutable object is never replaced.
+- **Write-once storage.** Once stored, an object is never replaced. That
+  holds for shared mutable copies too: each is stored under the ETag of one
+  version of the document.
 - **Storage credentials stay inside bunten.** They are held in memory, never
   logged and never sent to a package upstream. Requests for credentials refuse
   redirects. Error messages carry a status and the service's error code and
@@ -1061,12 +1115,16 @@ it in `src/server.ts`.
   the full download is hashed and stored. This is deliberate.
 - **Fills always read back from storage.** With S3, that is one extra round
   trip per miss.
-- **Mutable responses live only in memory.** They are not also written to
-  object storage as a stale fallback, so a restarted pod has no stale copy. The
-  code has a marked place for this in `Engine.getMutable`.
-- **Revalidation needs an ETag and a copy in memory.** bunten does not use
-  `If-Modified-Since`, and a copy that was evicted, or lost with a restarted
-  pod, is fetched again in full.
+- **No stale copy from storage.** A stored mutable body is read only for the
+  ETag upstream has just named. When upstream is down, a pod that holds no
+  copy in memory cannot tell which stored body is current, and answers 502.
+- **Mutable responses are always sent by bunten.** `BUNTEN_SERVE_MODE=redirect`
+  covers immutable objects only; a stored mutable body is read by bunten and
+  sent from its memory.
+- **Revalidation needs an ETag.** bunten does not use `If-Modified-Since`. A
+  document that upstream sends without an ETag is not shared through storage,
+  and a copy of it that was evicted, or lost with a restarted pod, is fetched
+  again in full.
 - **Slow clients can hold mutable responses in memory.** A body being sent to
   a client is outside the memory budgets until the client has read it. A
   response over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` is also not cached, so each

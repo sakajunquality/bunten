@@ -59,7 +59,7 @@ function labelString(labels: Labels): string {
   return parts.length ? `{${parts.join(",")}}` : "";
 }
 
-export type CacheResult = "hit" | "miss" | "revalidated" | "stale" | "negative";
+export type CacheResult = "hit" | "miss" | "revalidated" | "stored" | "stale" | "negative";
 
 export class Metrics {
   readonly requests = new Counter("bunten_requests_total", "Requests by ecosystem, class and response status.");
@@ -67,7 +67,7 @@ export class Metrics {
   readonly upstreamErrors = new Counter("bunten_upstream_errors_total", "Failed upstream fetches (network errors, timeouts, unexpected statuses).");
   readonly integrityFailures = new Counter("bunten_integrity_failures_total", "Immutable objects rejected by ingest verification.");
   readonly bytesServed = new Counter("bunten_bytes_served_total", "Response body bytes served to clients.");
-  readonly storageErrors = new Counter("bunten_storage_errors_total", "Failed writes of verified objects to storage.");
+  readonly storageErrors = new Counter("bunten_storage_errors_total", "Failed storage operations: writes of verified objects, and reads and writes of shared mutable copies.");
   readonly overloadRejections = new Counter("bunten_overload_rejections_total", "Requests answered 503 because a fetch queue or a byte budget (spool, mutable fetches) was full.");
   readonly policyDecisions = new Counter("bunten_policy_decisions_total", "Policy decisions by ecosystem, policy (deny, min_release_age, private) and mode (enforce, audit).");
   readonly denyReloadFailures = new Counter("bunten_deny_reload_failures_total", "Reloads of the deny object that failed; the last good list stayed in force.");

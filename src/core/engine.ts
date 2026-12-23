@@ -56,12 +56,21 @@
  * Revalidation. An expired mutable copy that came with an ETag is not fetched
  * again: upstream is asked with If-None-Match, and a 304 for that ETag keeps
  * the copy.
+ *
+ * Shared mutable copies (`mutableStore`). The LRU is per process, so a new
+ * process would fetch every document again. With the store on, a mutable body
+ * that came with an ETag is also written to object storage, under a key made
+ * from the route key, the ETag and the encoding. Storage stays write-once:
+ * another version of the document has another ETag and so another key. A
+ * process that holds no copy asks upstream with HEAD which ETag is current,
+ * and takes the body from storage if it is there. Upstream alone says what is
+ * current; storage only saves the transfer of the body.
  */
 
 import { randomUUID } from "node:crypto";
 import { open, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import type { Storage, StoredObject } from "../storage/types.ts";
+import { MUTABLE_STORE_PREFIX, type Storage, type StoredObject } from "../storage/types.ts";
 import { BudgetExceededError, ByteBudget, type Reservation } from "./budget.ts";
 import { ByteLRU } from "./lru.ts";
 import type { CacheResult, Metrics } from "./metrics.ts";
@@ -98,6 +107,8 @@ export interface EngineOptions {
   maxMutableFetchQueue: number;
   /** Byte budget for all mutable bodies being fetched at one time. */
   mutableFetchBudgetBytes: number;
+  /** Also keep mutable bodies in object storage, shared by every process that uses it. */
+  mutableStore: boolean;
   /** Largest immutable upstream body accepted (streamed to the spool dir, not memory). */
   maxObjectBytes: number;
   maxConcurrentFills: number;
@@ -121,7 +132,8 @@ type UpstreamOpen =
   | { kind: "error"; reason: string };
 
 type MutableResult =
-  | { kind: "hit" | "miss" | "revalidated"; entry: CachedResponse }
+  /** `stored`: upstream named the current ETag and the body came from object storage. */
+  | { kind: "hit" | "miss" | "revalidated" | "stored"; entry: CachedResponse }
   /** The expired copy. `refused`: no fetch was made, for lack of capacity; otherwise the fetch failed. */
   | { kind: "stale"; entry: CachedResponse; refused: boolean }
   | { kind: "gone"; status: number; negative: boolean }
@@ -165,6 +177,8 @@ const NEGATIVE_CACHE_BYTES = 4 * 1024 * 1024;
 const RETRY_AFTER_SEC = "1";
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 5;
+/** Writes of mutable bodies to storage that may be under way at one time. More are skipped. */
+const MAX_PENDING_STORES = 64;
 
 export class Engine {
   private readonly lru: ByteLRU<CachedResponse>;
@@ -177,6 +191,7 @@ export class Engine {
   private readonly mutableBudget: ByteBudget;
   /** Streams that are decoding a gzip body for a client right now. */
   private clientDecodes = 0;
+  private pendingStores = 0;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
 
@@ -585,6 +600,7 @@ export class Engine {
       case "hit":
       case "miss":
       case "revalidated":
+      case "stored":
       case "stale": {
         this.count(labels, r.kind);
         const e = r.entry;
@@ -683,6 +699,11 @@ export class Engine {
     // the one the request found when it came in. With upstream's ETag it
     // turns the fetch into a question: a 304 carries no body.
     const prior = this.lru.get(key) ?? seen;
+    // No copy here: another process may have stored the body upstream now has.
+    if (!prior && this.opts.mutableStore) {
+      const shared = await this.fromStore(adapter, key, upstream);
+      if (shared) return shared;
+    }
     let up = await this.openUpstream(adapter, upstream, { gzip: true, validator: prior?.validator });
     if (up.kind === "unchanged") {
       // A 304 confirms the copy only if it is for the ETag that was sent. One
@@ -736,6 +757,10 @@ export class Engine {
         // The resource exists: a "not found" remembered from before (a forced
         // refresh looks past it) must not come back when this copy is gone.
         this.negative.delete(key);
+        // Without upstream's ETag no other process could ask for this body.
+        if (this.opts.mutableStore && validator !== null && encoding !== null) {
+          this.toStore(adapter, key, validator, encoding, body, entry.headers["content-type"]);
+        }
         return { kind: "miss", entry };
       } catch (e) {
         // Too much is being fetched at once: answer like a full queue.
@@ -754,11 +779,109 @@ export class Engine {
     // stale-if-error: serve the expired in-memory copy if we still have one.
     // The copy the request started from counts, even if it has been evicted
     // in the meantime.
-    // Seam: a persistent stale fallback (e.g. mutable responses also written
-    // to object storage, overwritable) would be consulted here.
+    // Storage is not asked here: a stored body is read only for the ETag
+    // upstream has just named, and upstream did not answer.
     const stale = this.lru.get(key) ?? prior;
     if (stale) return { kind: "stale", entry: stale, refused: false };
     return { kind: "error", reason: failure };
+  }
+
+  /**
+   * Look for the current body in object storage. Upstream is asked with HEAD
+   * for the ETag it has now; the body under that ETag's key, if any, is the
+   * one a GET would bring. Returns null when the answer has to come from a
+   * full fetch instead: upstream did not answer the HEAD with 200 and an ETag
+   * (a registry need not support HEAD), nothing is stored for that ETag, or
+   * what is stored cannot be used. A "not found" is left to the GET as well.
+   */
+  private async fromStore(adapter: Adapter, key: string, upstream: UpstreamRequest): Promise<MutableResult | null> {
+    let res: Response;
+    try {
+      res = await this.fetchUpstream(adapter, upstream, { gzip: true, head: true });
+    } catch {
+      // The GET that follows reports and counts a failing upstream.
+      return null;
+    }
+    await res.body?.cancel().catch(() => {});
+    if (res.status !== 200) return null;
+    const validator = res.headers.get("etag");
+    const encoding = bodyEncoding(res);
+    if (validator === null || encoding === null) return null;
+
+    const storeKey = mutableStoreKey(adapter.name, key, validator, encoding);
+    const unusable = (e: unknown): null => {
+      this.opts.metrics.storageErrors.inc({ ecosystem: adapter.name });
+      console.error(`[bunten] stored copy of ${key} (${storeKey}) cannot be used: ${errMsg(e)}`);
+      return null;
+    };
+    let obj: StoredObject | null;
+    try {
+      obj = await this.opts.storage.get(storeKey);
+    } catch (e) {
+      return unusable(e);
+    }
+    if (!obj) return null;
+
+    const hold = this.mutableBudget.open();
+    try {
+      if (obj.size > this.opts.maxMutableFetchBytes) {
+        cancelBody(obj.body);
+        return unusable(new Error(`it has ${obj.size} bytes, more than a mutable body may have`));
+      }
+      if (!hold.grow(obj.size)) {
+        cancelBody(obj.body);
+        return this.staleOrBusy(key);
+      }
+      const body = new Uint8Array(await new Response(obj.body).arrayBuffer());
+      if (body.byteLength !== obj.size) throw new Error(`it has ${body.byteLength} bytes, storage said ${obj.size}`);
+      // The same check as for a body from upstream: whole, and not larger decoded than allowed.
+      const decodedSize = encoding === "gzip" ? await gunzipSize(body, this.opts.maxMutableFetchBytes) : undefined;
+      const entry: CachedResponse = {
+        status: 200,
+        body,
+        ...(decodedSize !== undefined ? { encoding: "gzip" as const, decodedSize } : {}),
+        headers: pickHeaders(res.headers, MUTABLE_HEADERS),
+        etag: validator,
+        validator,
+        fetchedAt: this.now(),
+      };
+      if (body.byteLength <= this.opts.mutableMaxEntryBytes) {
+        this.lru.set(key, entry, lruCost(key, entry));
+      }
+      this.negative.delete(key);
+      return { kind: "stored", entry };
+    } catch (e) {
+      // A copy that cannot be used stays where it is (storage is write-once),
+      // and the document is fetched in full until upstream's ETag changes.
+      return unusable(e);
+    } finally {
+      hold.release();
+    }
+  }
+
+  /**
+   * Write a mutable body to object storage for other processes, without
+   * making the response wait. The copy that is being written is taken from
+   * the mutable fetch budget until the write has ended. Nothing depends on
+   * the write: with no room in the budget, or too many writes under way, it
+   * is skipped, and a failure is logged and counted.
+   */
+  private toStore(adapter: Adapter, key: string, validator: string, encoding: "gzip" | "identity", body: Uint8Array, contentType?: string): void {
+    if (this.pendingStores >= MAX_PENDING_STORES) return;
+    const hold = this.mutableBudget.open();
+    if (!hold.grow(body.byteLength)) return;
+    this.pendingStores++;
+    const storeKey = mutableStoreKey(adapter.name, key, validator, encoding);
+    Promise.resolve()
+      .then(() => this.opts.storage.putIfAbsent(storeKey, new Blob([body]), contentType ?? "application/octet-stream"))
+      .catch((e) => {
+        this.opts.metrics.storageErrors.inc({ ecosystem: adapter.name });
+        console.error(`[bunten] could not store a copy of ${key} (${storeKey}): ${errMsg(e)}`);
+      })
+      .finally(() => {
+        hold.release();
+        this.pendingStores--;
+      });
   }
 
   private verifyContext(adapter: Adapter): VerifyContext {
@@ -915,13 +1038,13 @@ export class Engine {
   }
 
   /**
-   * Send the GET. An adapter with `redirectHosts` gets its redirects followed
+   * Send the GET, or the HEAD. An adapter with `redirectHosts` gets its redirects followed
    * here, one hop at a time, so that each target can be checked before it is
    * contacted. The same headers go to every hop; they carry no credentials.
    */
   private async fetchUpstream(adapter: Adapter, up: UpstreamRequest, how: UpstreamHow = {}): Promise<Response> {
     const init = {
-      method: "GET",
+      method: how.head ? "HEAD" : "GET",
       headers: this.upstreamHeaders(up, how),
       // A gzip body is kept as it arrives, so Bun must not decode it.
       ...(how.gzip ? { decompress: false } : {}),
@@ -1095,6 +1218,21 @@ interface UpstreamHow {
   gzip?: boolean;
   /** An ETag to send as If-None-Match; upstream may then answer 304. */
   validator?: string;
+  /** Send HEAD: the headers a GET would bring, and no body. */
+  head?: boolean;
+}
+
+/**
+ * The storage key of a mutable body. It names one version of one document in
+ * one encoding, so the bytes under it never change: another version has
+ * another ETag. The key is a hash because an ETag is not safe key text and a
+ * route key can be long. What is hashed is the JSON text of the three parts,
+ * so that no two different triples give the same input, whatever upstream
+ * puts in its ETag.
+ */
+export function mutableStoreKey(ecosystem: string, key: string, etag: string, encoding: "gzip" | "identity"): string {
+  const hash = new Bun.CryptoHasher("sha256").update(JSON.stringify([key, encoding, etag])).digest("hex");
+  return `${MUTABLE_STORE_PREFIX}/${ecosystem}/${hash}`;
 }
 
 /**
