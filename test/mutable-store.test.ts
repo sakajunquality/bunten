@@ -1,7 +1,13 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { mutableStoreKey } from "../src/core/engine.ts";
+import { FsStorage } from "../src/storage/fs.ts";
+import { GcsStorage } from "../src/storage/gcs.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
+import { S3Storage } from "../src/storage/s3.ts";
 import type { Storage, StoredObject } from "../src/storage/types.ts";
 import { cleanupSpoolDirs, fakeUpstream, makeApp, sleep, sri, type FakeUpstream, type TestApp } from "./helpers.ts";
 
@@ -351,5 +357,269 @@ describe("a tarball fill reads its digest from a stored document", () => {
     expect(r.status).toBe(200);
     expect(await bytesOf(r)).toEqual(tarball);
     expect(up.requests.slice(before).map((q) => `${q.method} ${q.path}`)).toEqual(["HEAD /is-odd", "GET /is-odd/-/is-odd-1.0.0.tgz"]);
+  });
+});
+
+/** A storage that answers every get with one object, as given. */
+function fixed(make: () => StoredObject): Storage & { puts: number } {
+  return {
+    kind: "fixed",
+    puts: 0,
+    async get() {
+      return make();
+    },
+    async putIfAbsent() {
+      this.puts++;
+      return true;
+    },
+  };
+}
+
+const streamOf = (...chunks: Uint8Array[]) =>
+  new ReadableStream<Uint8Array>({
+    start(c) {
+      for (const chunk of chunks) c.enqueue(chunk);
+      c.close();
+    },
+  });
+
+describe("a stored body is read within the size storage announced, and within a time", () => {
+  const state = { doc: doc("one"), etag: 'W/"v1"' };
+  const good = gzip(state.doc);
+
+  test("a body longer than announced is given up at the first byte too many", async () => {
+    const up = registry(state);
+    let pulled = 0;
+    let cancelled = false;
+    const storage = fixed(() => ({
+      size: good.byteLength,
+      body: new ReadableStream<Uint8Array>({
+        pull(c) {
+          pulled++;
+          c.enqueue(pulled === 1 ? good : new Uint8Array(1024));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    }));
+    const t = makeApp(up.url, { env: ON, storage });
+    const r = await t.get("/npm/is-odd");
+    expect(r.headers.get("x-bunten-cache")).toBe("MISS");
+    expect(await r.text()).toBe(state.doc);
+    expect(cancelled).toBe(true);
+    // The endless stream was not drained.
+    expect(pulled).toBeLessThan(5);
+    expect(t.app.metrics.storageErrors.get({ ecosystem: "npm" })).toBe(1);
+  });
+
+  test("a body shorter than announced is not used", async () => {
+    const up = registry(state);
+    const storage = fixed(() => ({ size: good.byteLength, body: streamOf(good.slice(0, good.byteLength - 3)) }));
+    const t = makeApp(up.url, { env: ON, storage });
+    const r = await t.get("/npm/is-odd");
+    expect(r.headers.get("x-bunten-cache")).toBe("MISS");
+    expect(await r.text()).toBe(state.doc);
+    expect(t.app.metrics.storageErrors.get({ ecosystem: "npm" })).toBe(1);
+  });
+
+  test("a body that comes in pieces, or as a Blob, is used", async () => {
+    const up = registry(state);
+    for (const body of [streamOf(good.slice(0, 7), good.slice(7, 100), good.slice(100)), new Blob([good])]) {
+      const t = makeApp(up.url, { env: ON, storage: fixed(() => ({ size: good.byteLength, body })) });
+      const r = await t.get("/npm/is-odd");
+      expect(r.headers.get("x-bunten-cache")).toBe("STORED");
+      expect(await r.text()).toBe(state.doc);
+    }
+  });
+
+  test("a body that stops arriving, or a lookup that never answers, is given up after the upstream timeout", async () => {
+    const up = registry(state);
+    let cancelled = false;
+    const stalled: Storage = fixed(() => ({
+      size: good.byteLength,
+      body: new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(good.slice(0, 10));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    }));
+    const silent: Storage = { kind: "silent", get: () => new Promise(() => {}), putIfAbsent: async () => true };
+    for (const storage of [stalled, silent]) {
+      const t = makeApp(up.url, { env: { ...ON, BUNTEN_UPSTREAM_TIMEOUT: "100ms" }, storage });
+      const started = Date.now();
+      const r = await t.get("/npm/is-odd");
+      expect(r.status).toBe(200);
+      expect(r.headers.get("x-bunten-cache")).toBe("MISS");
+      expect(await r.text()).toBe(state.doc);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(t.app.metrics.storageErrors.get({ ecosystem: "npm" })).toBe(1);
+      // The mutable slot is free again: the next document is served.
+      expect((await t.get("/npm/is-even")).status).toBe(200);
+    }
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe("the write to storage", () => {
+  test("starts only after the request has its answer", async () => {
+    const up = registry({ doc: doc("one"), etag: 'W/"v1"' });
+    const storage = new MemoryStorage();
+    const t = makeApp(up.url, { env: ON, storage });
+    const r = await t.get("/npm/is-odd");
+    // The response is here and nothing has been written yet.
+    expect(storage.writes).toBe(0);
+    await r.arrayBuffer();
+    expect(await stored(storage, mutableStoreKey("npm", KEY, 'W/"v1"', "gzip"))).toBe(true);
+  });
+
+  test("is skipped when 64 writes are under way, and the document is still served", async () => {
+    const up = upstream((req, path) =>
+      new Response(gzip(`{"name":"${path}"}`), { headers: { "content-type": "application/json", "content-encoding": "gzip", etag: `"${path}"` } }),
+    );
+    let started = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const storage: Storage = {
+      kind: "slow",
+      get: async () => null,
+      async putIfAbsent() {
+        started++;
+        await gate;
+        return true;
+      },
+    };
+    const t = makeApp(up.url, { env: ON, storage });
+    for (let i = 0; i < 70; i++) {
+      const r = await t.get(`/npm/pkg-${i}`);
+      expect(r.status).toBe(200);
+      await r.arrayBuffer();
+    }
+    await sleep(30);
+    expect(started).toBe(64);
+    release();
+    await sleep(30);
+    // Room again.
+    await (await t.get("/npm/pkg-next")).arrayBuffer();
+    await sleep(30);
+    expect(started).toBe(65);
+  });
+
+  test("a body that is refused for its size is not written", async () => {
+    const state = { doc: doc("one"), etag: 'W/"v1"' };
+    const up = registry(state);
+    const size = gzip(state.doc).byteLength;
+    const storage = new MemoryStorage();
+    const t = makeApp(up.url, {
+      env: { ...ON, BUNTEN_MUTABLE_MAX_FETCH_BYTES: `${size - 1}B`, BUNTEN_MUTABLE_MAX_ENTRY_BYTES: `${size - 1}B`, BUNTEN_MUTABLE_FETCH_BUDGET_BYTES: `${2 * (size - 1)}B` },
+      storage,
+    });
+    expect((await t.get("/npm/is-odd")).status).toBe(502);
+    await sleep(30);
+    expect(storage.writes).toBe(0);
+  });
+});
+
+describe("the shared store on each backend", () => {
+  const state = { doc: doc("one"), etag: 'W/"v1"' };
+
+  async function roundTrip(storage: Storage): Promise<void> {
+    const up = registry(state);
+    const first = makeApp(up.url, { env: ON, storage });
+    const r1 = await first.get("/npm/is-odd", GZ);
+    expect(r1.headers.get("x-bunten-cache")).toBe("MISS");
+    await r1.arrayBuffer();
+    const key = mutableStoreKey("npm", KEY, 'W/"v1"', "gzip");
+    let found = false;
+    for (let i = 0; i < 200 && !found; i++) {
+      const o = await storage.get(key);
+      if (o) {
+        found = true;
+        expect(new Uint8Array(await new Response(o.body).arrayBuffer())).toEqual(gzip(state.doc));
+      } else await sleep(5);
+    }
+    expect(found).toBe(true);
+
+    const second = makeApp(up.url, { env: ON, storage });
+    const r2 = await second.get("/npm/is-odd", GZ);
+    expect(r2.headers.get("x-bunten-cache")).toBe("STORED");
+    expect(await bytesOf(r2)).toEqual(gzip(state.doc));
+    const plain = await second.get("/npm/is-odd");
+    expect(await plain.text()).toBe(state.doc);
+    expect(methods(up)).toEqual(["HEAD", "GET", "HEAD"]);
+    expect(first.app.metrics.storageErrors.get({ ecosystem: "npm" })).toBe(0);
+    expect(second.app.metrics.storageErrors.get({ ecosystem: "npm" })).toBe(0);
+  }
+
+  test("fs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bunten-mutable-store-"));
+    try {
+      await roundTrip(new FsStorage(dir));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("s3 (a fake endpoint): a conditional PUT under mutable/, then a GET", async () => {
+    const objects = new Map<string, Uint8Array>();
+    const s3 = upstream(async (req, path) => {
+      const key = decodeURIComponent(path.replace(/^\/bucket\//, ""));
+      if (req.method === "PUT") {
+        if (req.headers.get("if-none-match") === "*" && objects.has(key)) return new Response("", { status: 412 });
+        objects.set(key, new Uint8Array(await req.arrayBuffer()));
+        return new Response("", { status: 200, headers: { etag: '"x"' } });
+      }
+      const o = objects.get(key);
+      if (!o) return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+      return new Response(req.method === "HEAD" ? null : o, {
+        headers: { "content-length": String(o.byteLength), etag: '"x"', "last-modified": new Date().toUTCString() },
+      });
+    });
+    await roundTrip(new S3Storage({ bucket: "bucket", prefix: "cache/", endpoint: s3.url, region: "us-east-1", accessKeyId: "test", secretAccessKey: "test" }));
+    expect([...objects.keys()]).toEqual([`cache/${mutableStoreKey("npm", KEY, 'W/"v1"', "gzip")}`]);
+    const put = s3.requests.find((q) => q.method === "PUT")!;
+    expect(put.headers.get("if-none-match")).toBe("*");
+    expect(put.headers.get("content-type")).toBe("application/json");
+    expect(put.headers.get("content-length")).toBe(String(gzip(state.doc).byteLength));
+  });
+
+  test("gcs (a fake XML API endpoint): a PUT with a generation precondition under mutable/, then a GET", async () => {
+    const objects = new Map<string, Uint8Array>();
+    const gcs = upstream(async (req, path) => {
+      if (req.headers.get("authorization") !== "Bearer tok") return new Response("", { status: 401 });
+      const key = decodeURIComponent(path.replace(/^\/my-bucket\//, ""));
+      if (req.method === "PUT") {
+        const body = new Uint8Array(await req.arrayBuffer());
+        if (req.headers.get("x-goog-if-generation-match") === "0" && objects.has(key)) return new Response("", { status: 412 });
+        objects.set(key, body);
+        return new Response("", { status: 200 });
+      }
+      const o = objects.get(key);
+      if (!o) return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+      return new Response(o, { headers: { "content-length": String(o.byteLength) } });
+    });
+    const credentials = { describe: async () => "test", token: async () => "tok", invalidate: () => {} };
+    await roundTrip(new GcsStorage({ bucket: "my-bucket", prefix: "cache/", endpoint: gcs.url, credentials }));
+    expect([...objects.keys()]).toEqual([`cache/${mutableStoreKey("npm", KEY, 'W/"v1"', "gzip")}`]);
+    const put = gcs.requests.find((q) => q.method === "PUT")!;
+    expect(put.headers.get("x-goog-if-generation-match")).toBe("0");
+    expect(put.headers.get("content-length")).toBe(String(gzip(state.doc).byteLength));
+  });
+});
+
+describe("the policy still decides when a document comes from storage", () => {
+  test("a denied package is refused before upstream or storage is asked", async () => {
+    const state = { doc: doc("one"), etag: 'W/"v1"' };
+    const up = registry(state);
+    const storage = new MemoryStorage();
+    await warm(up, storage, 'W/"v1"');
+    const before = up.requests.length;
+    const t = makeApp(up.url, { env: { ...ON, BUNTEN_DENY: "npm:is-odd" }, storage });
+    const r = await t.get("/npm/is-odd");
+    expect(r.status).toBe(403);
+    expect(up.requests.length).toBe(before);
   });
 });

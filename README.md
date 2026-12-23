@@ -32,7 +32,7 @@ path into one of four classes. Any path it does not recognise is denied.
 | Class         | Behaviour |
 | ------------- | --------- |
 | `immutable`   | Stored once in object storage and never overwritten. After that the object never goes upstream again. |
-| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). An expired copy is checked against upstream with its ETag and fetched again only if it changed. If upstream fails, bunten serves the expired copy (stale-if-error). With S3 or Cloud Storage the body is also [kept in object storage](#shared-mutable-copies), so a new pod does not fetch it again. |
+| `mutable`     | Kept in a per-process, byte-bounded in-memory LRU with a short TTL (default 5 min). An expired copy is checked against upstream with its ETag and fetched again only if it changed. If upstream fails, bunten serves the expired copy (stale-if-error). With S3 or Cloud Storage the body is also [kept in object storage](#shared-mutable-copies), so a new pod does not fetch it again (unless `BUNTEN_MUTABLE_STORE=off`). |
 | `passthrough` | Relayed and not cached. No route uses it yet. |
 | `deny`        | Returns 404. Only `GET` and `HEAD` are allowed anywhere; other methods get 405. |
 
@@ -169,16 +169,19 @@ read it from there.
   which is why the same `putIfAbsent` works on every backend. Old versions
   stay in the bucket: give the prefix `mutable/` a lifecycle rule that
   expires objects after some days.
-- **The write does not delay the response.** It runs after the response is
-  on its way, and its bytes are counted in
+- **The write does not delay the response.** It starts after the request
+  has gone on with its response, and its bytes are counted in
   `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` until it ends. With no room there, or
   with 64 writes already under way, the write is skipped; a failed write is
   logged and counted in `bunten_storage_errors_total`. The next pod that
   fetches the document writes it.
-- **A stored body is checked like a fetched one.** A gzip body is decoded
-  once to see that it is whole and within `BUNTEN_MUTABLE_MAX_FETCH_BYTES`.
-  One that fails is not served; the document is fetched from upstream, and
-  the failure is logged and counted.
+- **A stored body is checked like a fetched one.** It must have exactly the
+  size storage announced, at most `BUNTEN_MUTABLE_MAX_FETCH_BYTES`, and it
+  is read into the mutable fetch budget. A gzip body is decoded once to see
+  that it is whole and within the same limit. The lookup and the read
+  together have the time of `BUNTEN_UPSTREAM_TIMEOUT`. A body that fails any
+  of this is not served; the document is fetched from upstream, and the
+  failure is logged and counted.
 - **It needs an upstream that answers `HEAD` with an ETag.** The npm
   registry does. `proxy.golang.org` sends no ETag, so Go version lists are
   not shared (they are a few hundred bytes). If the `HEAD` is answered with
@@ -1032,8 +1035,8 @@ hostile:
   adapters have validated, and against rules that were validated when they
   were read. The request-path check runs before storage is read and before
   upstream is contacted. No client request can read or write the deny object:
-  every key a request produces starts with an adapter's name, and the
-  object's key may not. Where the policy cannot decide, it refuses: an
+  every key a request produces starts with an adapter's name or with
+  `mutable/`, and the object's key may not. Where the policy cannot decide, it refuses: an
   unknown publish time is too young, a failed reload keeps the last list, and
   until a configured deny object has been read once, requests about a package
   get 503.

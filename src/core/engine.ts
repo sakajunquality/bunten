@@ -814,9 +814,18 @@ export class Engine {
       console.error(`[bunten] stored copy of ${key} (${storeKey}) cannot be used: ${errMsg(e)}`);
       return null;
     };
+    // One deadline for the lookup and the body: this runs in a mutable slot,
+    // and storage that stops answering must not keep the slot.
+    // Real time, like the timeout of an upstream fetch, not the engine's clock.
+    const deadline = Date.now() + this.opts.upstreamTimeoutMs;
     let obj: StoredObject | null;
     try {
-      obj = await this.opts.storage.get(storeKey);
+      const pending = this.opts.storage.get(storeKey);
+      // If the deadline wins, the object that still arrives is let go.
+      pending.then((late) => {
+        if (late && Date.now() >= deadline) cancelBody(late.body);
+      }, () => {});
+      obj = await before(pending, deadline - Date.now(), "storage did not answer in time");
     } catch (e) {
       return unusable(e);
     }
@@ -832,8 +841,7 @@ export class Engine {
         cancelBody(obj.body);
         return this.staleOrBusy(key);
       }
-      const body = new Uint8Array(await new Response(obj.body).arrayBuffer());
-      if (body.byteLength !== obj.size) throw new Error(`it has ${body.byteLength} bytes, storage said ${obj.size}`);
+      const body = await readExactly(obj, deadline - Date.now());
       // The same check as for a body from upstream: whole, and not larger decoded than allowed.
       const decodedSize = encoding === "gzip" ? await gunzipSize(body, this.opts.maxMutableFetchBytes) : undefined;
       const entry: CachedResponse = {
@@ -861,10 +869,12 @@ export class Engine {
 
   /**
    * Write a mutable body to object storage for other processes, without
-   * making the response wait. The copy that is being written is taken from
-   * the mutable fetch budget until the write has ended. Nothing depends on
-   * the write: with no room in the budget, or too many writes under way, it
-   * is skipped, and a failure is logged and counted.
+   * making the response wait: the write starts in a later turn of the event
+   * loop, after the caller has gone on with the response. The copy that is
+   * written is taken from the mutable fetch budget, from now until the write
+   * has ended. Nothing depends on the write: with no room in the budget, or
+   * too many writes under way, it is skipped, and a failure is logged and
+   * counted.
    */
   private toStore(adapter: Adapter, key: string, validator: string, encoding: "gzip" | "identity", body: Uint8Array, contentType?: string): void {
     if (this.pendingStores >= MAX_PENDING_STORES) return;
@@ -872,16 +882,20 @@ export class Engine {
     if (!hold.grow(body.byteLength)) return;
     this.pendingStores++;
     const storeKey = mutableStoreKey(adapter.name, key, validator, encoding);
-    Promise.resolve()
-      .then(() => this.opts.storage.putIfAbsent(storeKey, new Blob([body]), contentType ?? "application/octet-stream"))
-      .catch((e) => {
-        this.opts.metrics.storageErrors.inc({ ecosystem: adapter.name });
-        console.error(`[bunten] could not store a copy of ${key} (${storeKey}): ${errMsg(e)}`);
-      })
-      .finally(() => {
-        hold.release();
-        this.pendingStores--;
-      });
+    // Not a microtask: that would run, and copy the body into the Blob,
+    // before the request that waits for this fetch goes on.
+    setTimeout(() => {
+      Promise.resolve()
+        .then(() => this.opts.storage.putIfAbsent(storeKey, new Blob([body]), contentType ?? "application/octet-stream"))
+        .catch((e) => {
+          this.opts.metrics.storageErrors.inc({ ecosystem: adapter.name });
+          console.error(`[bunten] could not store a copy of ${key} (${storeKey}): ${errMsg(e)}`);
+        })
+        .finally(() => {
+          hold.release();
+          this.pendingStores--;
+        });
+    }, 0);
   }
 
   private verifyContext(adapter: Adapter): VerifyContext {
@@ -1335,6 +1349,51 @@ async function gunzipInto(gz: Uint8Array, size: number): Promise<Uint8Array> {
   }
   if (off !== size) throw new Error("the body decodes to less than its measured size");
   return out;
+}
+
+/** `p`, or a rejection with `what` if it has not settled after `ms`. */
+function before<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(what)), Math.max(0, ms));
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+/**
+ * Read a stored body into one buffer of the size storage announced, which the
+ * caller has reserved. A body that is longer or shorter is an error, found as
+ * soon as it shows, and so is one that has not ended after `ms`: nothing more
+ * than the announced size is ever held.
+ */
+async function readExactly(obj: StoredObject, ms: number): Promise<Uint8Array> {
+  const stream = obj.body instanceof Blob ? obj.body.stream() : obj.body;
+  const reader = (stream as ReadableStream<Uint8Array>).getReader();
+  const buf = new Uint8Array(obj.size);
+  const deadline = Date.now() + Math.max(0, ms);
+  let off = 0;
+  try {
+    for (;;) {
+      const { done, value } = await before(reader.read(), deadline - Date.now(), "storage did not send the body in time");
+      if (done) break;
+      if (off + value.byteLength > obj.size) throw new Error(`it has more bytes than the ${obj.size} storage said`);
+      buf.set(value, off);
+      off += value.byteLength;
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    throw e;
+  }
+  if (off !== obj.size) throw new Error(`it has ${off} bytes, storage said ${obj.size}`);
+  return buf;
 }
 
 /** What a mutable copy costs in the LRU: its body as stored, plus a little for the rest. */
