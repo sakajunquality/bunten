@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
 import { containerEndpoint, selectAwsSource, type AwsCredentials } from "../src/credentials/aws.ts";
 import { GCS_SCOPE, selectGcpSource } from "../src/credentials/gcp.ts";
-import { refreshing, type CredentialDeps } from "../src/credentials/refresh.ts";
+import { redact, refreshing, type CredentialDeps } from "../src/credentials/refresh.ts";
 import { GcsStorage } from "../src/storage/gcs.ts";
 import { createStorage } from "../src/storage/index.ts";
 import { S3Storage } from "../src/storage/s3.ts";
@@ -591,6 +591,13 @@ describe("Google Workload Identity Federation (external_account)", () => {
     expect(err!.message).toBe("security token exchange failed: 400 invalid_grant: raw [redacted] pct [redacted] sec [redacted] hdr [redacted]");
   });
 
+  test("redact removes a secret that contains an encoded form of another", () => {
+    const refresh = "abc/defgh";
+    const secret = "prefix-abc%2Fdefgh-suffix";
+    expect(redact(`echo ${secret} and ${refresh}`, [refresh, secret])).toBe("echo [redacted] and [redacted]");
+    expect(redact("short ones stay: abc", ["abc", undefined])).toBe("short ones stay: abc");
+  });
+
   test("an XML-escaped token in an STS error is removed", async () => {
     const t = fakeDeps(IRSA_ENV, () => new Response("<Error><Code>InvalidIdentityToken</Code><Message>bad a&amp;b&lt;c-token-value</Message></Error>", { status: 400 }), {
       [IRSA_ENV.AWS_WEB_IDENTITY_TOKEN_FILE]: "a&b<c-token-value",
@@ -841,6 +848,14 @@ describe("gcs storage (against a fake XML API endpoint)", () => {
       const st = new GcsStorage({ bucket: "my-bucket", endpoint: gone.url, credentials: tokens(["tok"]).credentials });
       await expect(st.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 NoSuchBucket");
       // A 404 without an error code (not Cloud Storage itself) is still a miss; of its body only 8 KiB are looked at.
+      // A code cut off at that limit is an error, not "no code".
+      const cut = fakeUpstream(() => new Response(" ".repeat(8 * 1024 - 10) + "<Code>NoSuchBucket</Code>", { status: 404 }));
+      try {
+        const st3 = new GcsStorage({ bucket: "my-bucket", endpoint: cut.url, credentials: tokens(["tok"]).credentials });
+        await expect(st3.get("go/m/@v/v1.0.0.zip")).rejects.toThrow("GCS GET failed: 404 unreadable");
+      } finally {
+        cut.stop();
+      }
       const st2 = new GcsStorage({ bucket: "my-bucket", endpoint: bare.url, credentials: tokens(["tok"]).credentials });
       expect(await st2.get("go/m/@v/v1.0.0.zip")).toBeNull();
     } finally {

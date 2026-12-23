@@ -107,10 +107,10 @@ time also share a byte budget, `BUNTEN_MUTABLE_FETCH_BUDGET_BYTES` (512MiB by
 default), with the same answer when it is full. A body without a usable
 Content-Length counts twice, because it is held as chunks and as the joined
 copy. A request whose client has
-disconnected while it waited is not fetched. Memory for mutable responses is
-that budget plus the LRU, plus one exception: a response too large for the LRU
-(over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES`) stays in memory until its clients have
-received it, and that time is not limited.
+disconnected while it waited is not fetched. The two budgets cover fetching
+and the cache. They do not cover responses on their way to clients: a body
+being sent, cached or not, stays in memory until its client has received it,
+and neither their number nor that time is limited.
 
 ### Route tables
 
@@ -587,9 +587,10 @@ it in `src/server.ts`.
   code has a marked place for this in `Engine.getMutable`.
 - **No upstream revalidation.** bunten does not send `If-None-Match` to
   upstream; an expired mutable entry is simply fetched again.
-- **Slow clients can hold large mutable responses in memory.** A mutable
-  response over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` is not cached, so each request
-  fetches its own copy and keeps it until the client has read it.
+- **Slow clients can hold mutable responses in memory.** A body being sent to
+  a client is outside the memory budgets until the client has read it. A
+  response over `BUNTEN_MUTABLE_MAX_ENTRY_BYTES` is also not cached, so each
+  request for it fetches its own copy.
 - **A started upstream fetch is not cancelled** when its clients disconnect.
   Only requests still waiting for a slot are dropped.
 - **Nothing cloud-specific has run against a real cloud.** The S3 and GCS

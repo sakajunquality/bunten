@@ -172,7 +172,7 @@ export class Engine {
     this.count(labels, "miss");
     // Singleflight sits outside the semaphore: followers of the same key wait
     // for the leader without consuming a fill slot.
-    const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, labels, abandoned), req.signal);
+    const r = await this.immutableFlights.do(route.key, (abandoned) => this.fillWithSlot(adapter, route, abandoned), req.signal);
     switch (r.kind) {
       case "stored": {
         // Always serve what storage holds: if another pod won the put race,
@@ -186,6 +186,9 @@ export class Engine {
       case "error":
         return textResponse(502, `bad gateway: ${r.reason}`, "MISS");
       case "busy":
+        // Counted per request: every client that shares the refused fill gets
+        // the 503. A client that left while it waited was not turned away.
+        if (!req.signal.aborted) this.opts.metrics.overloadRejections.inc(labels);
         return busyResponse();
     }
   }
@@ -193,17 +196,13 @@ export class Engine {
   private async fillWithSlot(
     adapter: Adapter,
     route: Extract<Route, { class: "immutable" }>,
-    labels: Labels,
     abandoned: () => boolean,
   ): Promise<FillResult> {
     let release: () => void;
     try {
       release = await this.fillSlots.acquire();
     } catch (e) {
-      if (e instanceof QueueFullError) {
-        this.opts.metrics.overloadRejections.inc(labels);
-        return { kind: "busy" };
-      }
+      if (e instanceof QueueFullError) return { kind: "busy" };
       throw e;
     }
     try {
@@ -211,9 +210,7 @@ export class Engine {
       // slot: do not download for nobody. (A client that joins in this instant
       // gets the 503 and retries.)
       if (abandoned()) return { kind: "busy" };
-      const r = await this.fillImmutable(adapter, route);
-      if (r.kind === "busy") this.opts.metrics.overloadRejections.inc(labels);
-      return r;
+      return await this.fillImmutable(adapter, route);
     } finally {
       release();
     }
@@ -223,7 +220,15 @@ export class Engine {
     // Resolve the expected digest before downloading anything (fail early).
     let expected: Extract<ExpectedDigest, { ok: true }> | null = null;
     if (route.expectedDigest) {
-      const d = await route.expectedDigest(this.verifyContext(adapter));
+      let d: ExpectedDigest;
+      try {
+        d = await route.expectedDigest(this.verifyContext(adapter));
+      } catch (e) {
+        // The metadata could not be fetched for lack of capacity: that is an
+        // overload (503, retry), not a failed verification.
+        if (e instanceof OverloadedError) return { kind: "busy" };
+        throw e;
+      }
       if (!d.ok) return this.verificationFailed(adapter, route.key, d.reason);
       expected = d;
     }
@@ -238,10 +243,11 @@ export class Engine {
     const spoolPath = join(this.opts.spoolDir, `${randomUUID()}.part`);
     // Held until the spool file is deleted.
     const hold = this.spoolBudget.open();
+    const file = { created: false };
     try {
       let digest: string | null;
       try {
-        digest = await this.spool(up.res, spoolPath, expected?.algorithm ?? null, hold);
+        digest = await this.spool(up.res, spoolPath, expected?.algorithm ?? null, hold, file);
       } catch (e) {
         if (e instanceof BudgetExceededError) return { kind: "busy" };
         this.opts.metrics.upstreamErrors.inc({ ecosystem: adapter.name });
@@ -261,11 +267,14 @@ export class Engine {
       }
       return { kind: "stored" };
     } finally {
-      // The bytes stay reserved if the file could not be deleted: they are still on disk.
-      const deleted = await unlink(spoolPath).then(
-        () => true,
-        (e) => (e as NodeJS.ErrnoException).code === "ENOENT",
-      );
+      // The bytes stay reserved if a file that was created could not be
+      // deleted: they are still on disk.
+      const deleted =
+        !file.created ||
+        (await unlink(spoolPath).then(
+          () => true,
+          (e) => (e as NodeJS.ErrnoException).code === "ENOENT",
+        ));
       if (deleted) hold.release();
       else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
@@ -277,9 +286,15 @@ export class Engine {
    *
    * The bytes are reserved in the spool budget through `hold`: all at once when
    * upstream announces the length, otherwise chunk by chunk. A body that does
-   * not fit throws BudgetExceededError.
+   * not fit throws BudgetExceededError. `file.created` is set once the file exists.
    */
-  private async spool(res: Response, path: string, algorithm: DigestAlgorithm | null, hold: Reservation): Promise<string | null> {
+  private async spool(
+    res: Response,
+    path: string,
+    algorithm: DigestAlgorithm | null,
+    hold: Reservation,
+    file: { created: boolean },
+  ): Promise<string | null> {
     const max = this.opts.maxObjectBytes;
     const declared = declaredLength(res);
     if (declared !== null && declared > max) {
@@ -291,7 +306,14 @@ export class Engine {
       throw new BudgetExceededError("the spool");
     }
     const hasher = algorithm ? new Bun.CryptoHasher(algorithm) : null;
-    const fh = await open(path, "wx");
+    let fh;
+    try {
+      fh = await open(path, "wx");
+    } catch (e) {
+      await res.body?.cancel().catch(() => {});
+      throw e;
+    }
+    file.created = true;
     try {
       if (res.body) {
         const reader = res.body.getReader();
@@ -489,6 +511,7 @@ export class Engine {
     return {
       fetchMutable: async (key, upstream, o) => {
         const r = await this.getMutable(adapter, key, upstream, o?.forceRefresh ?? false);
+        if (r.kind === "busy") throw new OverloadedError();
         return "entry" in r ? r.entry : null;
       },
     };
@@ -632,6 +655,9 @@ export class Engine {
 }
 
 // -------------------------------------------------------------------- utilities
+
+/** A fetch made for a fill was refused for lack of capacity (a queue or a budget). */
+class OverloadedError extends Error {}
 
 export function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
   if (!ifNoneMatch) return false;

@@ -118,18 +118,22 @@ export function secureUrl(value: string, what: string): string {
  * percent-, form- or XML-encoded.
  */
 export function redact(text: string, secrets: readonly (string | undefined)[]): string {
-  let out = text;
+  const forms = new Set<string>();
   for (const s of secrets) {
     if (s === undefined || s.length < 8) continue;
-    const forms = new Set([s, s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")]);
+    forms.add(s);
+    forms.add(s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;"));
     try {
       forms.add(encodeURIComponent(s));
       forms.add(new URLSearchParams({ v: s }).toString().slice(2));
     } catch {
       // Not encodable (a lone surrogate): the other forms still apply.
     }
-    for (const f of forms) out = out.split(f).join("[redacted]");
   }
+  // Longest first: one secret may contain a form of another, and replacing
+  // the inner one first would leave the rest of the outer one in place.
+  let out = text;
+  for (const f of [...forms].sort((a, b) => b.length - a.length)) out = out.split(f).join("[redacted]");
   return out;
 }
 

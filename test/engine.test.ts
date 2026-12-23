@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync } from "node:fs";
 import { loadConfig } from "../src/config.ts";
 import { Semaphore, QueueFullError } from "../src/core/semaphore.ts";
 import { MemoryStorage } from "../src/storage/memory.ts";
@@ -319,6 +320,16 @@ describe("spool disk budget", () => {
     expect(t.spoolFiles()).toEqual([]);
     fail = false;
     for (let i = 1; i <= 3; i++) expect((await t.get(`/go/m.io/x/@v/v1.0.${i}.zip`)).status).toBe(200);
+    expect(t.app.metrics.overloadRejections.get({ ecosystem: "go", class: "immutable" })).toBe(0);
+  });
+
+  test("nothing stays reserved when the spool file cannot be created", async () => {
+    const up = upstream(() => new Response(body));
+    const t = makeApp(up.url, { env: { BUNTEN_MAX_OBJECT_BYTES: "1KiB", BUNTEN_SPOOL_MAX_BYTES: "1KiB", BUNTEN_GO_NEGATIVE_TTL: "0" } });
+    rmSync(t.spoolDir, { recursive: true });
+    for (let i = 0; i < 3; i++) expect((await t.get("/go/m.io/x/@v/v1.0.0.zip")).status).toBe(502);
+    mkdirSync(t.spoolDir);
+    expect((await t.get("/go/m.io/x/@v/v1.0.0.zip")).status).toBe(200);
     expect(t.app.metrics.overloadRejections.get({ ecosystem: "go", class: "immutable" })).toBe(0);
   });
 
@@ -679,6 +690,31 @@ describe("npm tarball integrity", () => {
       return new Response("not found", { status: 404 });
     });
   }
+
+  test("metadata that cannot be fetched for lack of capacity -> 503, not a failed verification", async () => {
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const reg = registry({ serve: good });
+    const up = upstream(async (req, path) => {
+      if (path !== "/blocker") return fetch(new Request(reg.url + path, { headers: req.headers }));
+      reached.resolve();
+      await gate.promise;
+      return Response.json({});
+    });
+    const t = makeApp(up.url, { env: { BUNTEN_MAX_CONCURRENT_MUTABLE_FETCHES: "1", BUNTEN_MUTABLE_FETCH_QUEUE: "0" } });
+    const blocker = t.get("/npm/blocker");
+    await reached.promise; // the only mutable fetch slot is taken, and nothing may wait
+
+    const r = await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz");
+    expect(r.status).toBe(503);
+    expect(r.headers.get("retry-after")).toBe("1");
+    expect(t.app.metrics.integrityFailures.get({ ecosystem: "npm" })).toBe(0);
+    expect(t.app.metrics.overloadRejections.get({ ecosystem: "npm", class: "immutable" })).toBe(1);
+
+    gate.resolve();
+    expect((await blocker).status).toBe(200);
+    expect((await t.get("/npm/is-odd/-/is-odd-1.0.0.tgz")).status).toBe(200);
+  });
 
   test("matching integrity is stored and served", async () => {
     const up = registry({ serve: good });

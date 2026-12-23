@@ -158,5 +158,7 @@ async function errorCode(res: Response): Promise<string> {
     }
     await reader.cancel().catch(() => {});
   }
-  return /<Code>([A-Za-z0-9]{1,100})<\/Code>/.exec(text)?.[1] ?? "";
+  const code = /<Code>([A-Za-z0-9]{1,100})<\/Code>/.exec(text)?.[1];
+  // A code that starts but cannot be read (cut off at the limit) is still a code, not "none".
+  return code ?? (text.includes("<Code") ? "unreadable" : "");
 }
