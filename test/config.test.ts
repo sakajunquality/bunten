@@ -11,8 +11,8 @@ describe("listen port", () => {
     // Forms that worked before the value was checked keep working.
     expect(loadConfig({ BUNTEN_PORT: " 9090 " }).port).toBe(9090);
     expect(loadConfig({ BUNTEN_PORT: "0008080" }).port).toBe(8080);
+    // Only white space is no value.
     expect(loadConfig({ BUNTEN_PORT: "  " }).port).toBe(8080);
-    expect(loadConfig({ BUNTEN_PORT: " tcp://172.20.12.34:8080" }).port).toBe(8080);
   });
 
   test("the variable Kubernetes sets for a Service named bunten is ignored with a warning", () => {
@@ -28,6 +28,37 @@ describe("listen port", () => {
     expect(c.port).toBe(8080);
     expect(c.warnings.length).toBe(1);
     expect(c.warnings[0]).toContain("enableServiceLinks: false");
+
+    // A Service on another port, another protocol, or with an IPv6 address.
+    for (const [url, host, port] of [
+      ["tcp://10.0.0.1:80", "10.0.0.1", "80"],
+      ["udp://10.0.0.1:8080", "10.0.0.1", "8080"],
+      ["sctp://10.0.0.1:8080", "10.0.0.1", "8080"],
+      ["tcp://[fd00::1]:8080", "fd00::1", "8080"],
+    ] as const) {
+      const linked = loadConfig({ BUNTEN_PORT: url, BUNTEN_SERVICE_HOST: host, BUNTEN_SERVICE_PORT: port });
+      expect(linked.port).toBe(8080);
+      expect(linked.warnings.length).toBe(1);
+    }
+  });
+
+  test("a URL that is not exactly what Kubernetes sets stops startup", () => {
+    const link = { BUNTEN_SERVICE_HOST: "172.20.12.34", BUNTEN_SERVICE_PORT: "8080" };
+    // No Service variables beside it: the URL did not come from Kubernetes.
+    expect(() => loadConfig({ BUNTEN_PORT: "tcp://172.20.12.34:8080" })).toThrow(/BUNTEN_PORT must be a port number/);
+    expect(() => loadConfig({ BUNTEN_PORT: "tcp://172.20.12.34:8080", BUNTEN_SERVICE_HOST: "172.20.12.34" })).toThrow(/BUNTEN_PORT must be a port number/);
+    for (const v of [
+      "https://127.0.0.1:9443",
+      "http://172.20.12.34:8080",
+      "file://bad",
+      "tcp://172.20.12.34:9090",
+      "tcp://172.20.12.35:8080",
+      "tcp://172.20.12.34:8080/",
+      "tcp://172.20.12.34",
+      "TCP://172.20.12.34:8080",
+    ]) {
+      expect(() => loadConfig({ BUNTEN_PORT: v, ...link })).toThrow(/BUNTEN_PORT must be a port number/);
+    }
   });
 
   test("anything else that is not a port stops startup", () => {

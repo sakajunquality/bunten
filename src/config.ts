@@ -164,13 +164,14 @@ const DEFAULT_PORT = 8080;
  * BUNTEN_PORT to a URL. That is not a setting: a port set in the pod spec
  * replaces it. It is ignored with a warning instead of stopping every pod.
  */
-function listenPort(raw: string | undefined, warnings: string[]): number {
+function listenPort(env: Env, warnings: string[]): number {
+  const raw = env.BUNTEN_PORT;
   // Spaces around the value and leading zeros have always been accepted.
   const v = raw?.trim();
   if (v === undefined || v === "") return DEFAULT_PORT;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) {
+  if (isServiceLink(v, env)) {
     warnings.push(
-      `BUNTEN_PORT is a URL, not a port; it looks like the variable Kubernetes sets for a Service named "bunten". ` +
+      `BUNTEN_PORT is the address Kubernetes sets for a Service named "bunten", not a port. ` +
         `Ignored, listening on ${DEFAULT_PORT}. Set enableServiceLinks: false in the pod spec to stop this warning.`,
     );
     return DEFAULT_PORT;
@@ -179,6 +180,23 @@ function listenPort(raw: string | undefined, warnings: string[]): number {
     throw new Error(`BUNTEN_PORT must be a port number (0-65535), got ${JSON.stringify(raw)}`);
   }
   return Number(v);
+}
+
+/**
+ * Whether `v` is what Kubernetes puts into BUNTEN_PORT in every pod of a
+ * namespace that has a Service named "bunten": `<protocol>://<host>:<port>`,
+ * with the host and port it also puts into BUNTEN_SERVICE_HOST and
+ * BUNTEN_SERVICE_PORT. Only that exact value is recognized: any other URL in
+ * BUNTEN_PORT is somebody's mistake and must stop startup, not be skipped.
+ */
+function isServiceLink(v: string, env: Env): boolean {
+  const host = env.BUNTEN_SERVICE_HOST;
+  const port = env.BUNTEN_SERVICE_PORT;
+  if (!host || !port || !/^\d+$/.test(port)) return false;
+  const m = /^(tcp|udp|sctp):\/\/(.+):(\d+)$/.exec(v);
+  if (!m) return false;
+  // An IPv6 address is written in brackets in the URL and bare in the host variable.
+  return m[3] === port && (m[2] === host || m[2] === `[${host}]`);
 }
 
 export function loadConfig(env: Env = process.env): Config {
@@ -224,7 +242,7 @@ export function loadConfig(env: Env = process.env): Config {
   return {
     warnings,
     host: get("BUNTEN_HOST", "0.0.0.0"),
-    port: listenPort(env.BUNTEN_PORT, warnings),
+    port: listenPort(env, warnings),
     storage: {
       kind: storageKind,
       fsRoot: get("BUNTEN_FS_ROOT", "./data"),
