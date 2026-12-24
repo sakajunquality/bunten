@@ -13,7 +13,9 @@
  *   this package, this version and the SHA-512 digest the tarball must have.
  *
  * The digest is the one the fill compares the downloaded bytes with, so the
- * bytes that are stored are the bytes the statement is about.
+ * bytes that are stored are the bytes the statement is about. For that the
+ * metadata has to name exactly one SHA-512 digest (the caller sees to it):
+ * the fill accepts any digest the metadata lists.
  *
  * What is not checked: which repository or workflow built the package. The
  * statement proves that a build on an allowed CI system produced these bytes

@@ -751,6 +751,9 @@ export class Policy implements FillPolicy {
     } else if (digest.algorithm !== "sha512") {
       // A provenance statement names the SHA-512 of the tarball. Every version that has one has that digest in its metadata.
       problem = "the metadata gives no sha512 digest to compare the attestation with";
+    } else if (digest.digests.length !== 1) {
+      // The fill accepts bytes with any digest the metadata lists. With two, a statement about one would let the other in.
+      problem = "the metadata gives more than one sha512 digest";
     } else {
       problem = provenanceProblem(attestations, { name: subject.name, version: release.version, sha512: digest.digests }, trust);
     }

@@ -244,6 +244,20 @@ describe("npm provenance", () => {
     expect(await r.text()).toBe("npm:foo@1.2.3: provenance is not verified: the metadata gives no sha512 digest to compare the attestation with\n");
   });
 
+  test("metadata with a second sha512 digest cannot let in bytes the provenance is not about", async () => {
+    // The attestation is about the built tarball; the metadata adds the digest of the bytes that are served.
+    const built = new TextEncoder().encode("what the build produced");
+    const integrity = `${sri("sha512", built)} ${sri("sha512", tgz)}`;
+    for (const order of [integrity, integrity.split(" ").reverse().join(" ")]) {
+      const up = registry("foo", { "1.2.3": { attestations: sigstore.attestations({ ...FOO, tarball: built }), integrity: order } });
+      const t = makeApp(up.url, { env: VERIFY });
+      const r = await t.get(`/npm${TARBALL}`);
+      expect(r.status).toBe(403);
+      expect(await r.text()).toBe("npm:foo@1.2.3: provenance is not verified: the metadata gives more than one sha512 digest\n");
+      expect(t.storage.writes).toBe(0);
+    }
+  });
+
   test("the tarball still has to match the digest the provenance names", async () => {
     // The attestation and the metadata agree on a digest the served bytes do not have.
     const built = new TextEncoder().encode("what the build produced");

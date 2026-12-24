@@ -740,7 +740,8 @@ export BUNTEN_NPM_PROVENANCE_REQUIRE='npm:@acme-oss/*,npm:some-lib'
   3. The Rekor transparency log entry: the log's signature over the entry and
      its time, the inclusion proof up to a checkpoint the log signed, and
      that the entry is about this statement, this signature and this
-     certificate.
+     certificate. A bundle of the oldest format (v0.1) has no inclusion proof; for it the log's signature over the entry
+     is what is checked.
   4. The identity: the certificate was issued to an identity of one of the
      OIDC issuers in `BUNTEN_NPM_PROVENANCE_ISSUERS` (by default GitHub
      Actions and GitLab.com, the CI systems the npm registry accepts
@@ -783,8 +784,9 @@ export BUNTEN_NPM_PROVENANCE_REQUIRE='npm:@acme-oss/*,npm:some-lib'
 - **Unavailable is refused.** If the metadata names an attestation and the
   registry does not deliver it (an error, a 404, a document that is not
   JSON), the fill ends with `502`, or with `503` if there was no capacity to
-  fetch it. A version whose metadata has no SHA-512 digest cannot be
-  verified and is refused.
+  fetch it. A version whose metadata has no SHA-512 digest, or more than
+  one, cannot be verified and is refused: the fill accepts any digest the
+  metadata lists, and the statement vouches for one.
 - **A refusal is not remembered**, and nothing from the attestation document
   is written into a log line or a response: every reason is a fixed text.
 - **Audit mode.** With `BUNTEN_NPM_PROVENANCE_MODE=audit` nothing is refused.
