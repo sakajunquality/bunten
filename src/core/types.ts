@@ -54,6 +54,8 @@ export interface Subject {
 export interface Release {
   /** The version whose metadata entry matched the request. It comes from upstream, not from the request. */
   version: string;
+  /** The metadata says that the registry holds a provenance attestation for the version. */
+  provenance?: boolean;
 }
 
 /** The publish time of a version as the upstream metadata gives it, unchecked; undefined if it gives none. */
@@ -65,6 +67,18 @@ export type ReleaseTime = { ok: true; publishedAt: unknown } | { ok: false; reas
  * one (no usable Last-Modified).
  */
 export type ReleaseTimeResolver = (ctx: VerifyContext, version: string) => Promise<ReleaseTime>;
+
+/**
+ * The attestations upstream holds for a version: the parsed document, not
+ * verified and not trusted. The policy verifies it.
+ */
+export type Attestations = { ok: true; document: unknown } | { ok: false; reason: string };
+
+/**
+ * Fetches the attestations of a version. The engine asks only when the policy
+ * needs them, before the object itself is asked for.
+ */
+export type AttestationResolver = (ctx: VerifyContext, version: string) => Promise<Attestations>;
 
 /** A mutable resource as a resolver reads it. */
 export interface MutableDocument {
@@ -137,6 +151,8 @@ export type Route =
       subject?: Subject;
       /** Where the publish time of the object's version can be looked up, if anywhere. */
       releaseTime?: ReleaseTimeResolver;
+      /** Where the attestations of the object's version can be fetched, if anywhere. */
+      attestations?: AttestationResolver;
     }
   | {
       class: "mutable";

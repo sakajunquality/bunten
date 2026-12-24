@@ -69,7 +69,7 @@ export class Metrics {
   readonly bytesServed = new Counter("bunten_bytes_served_total", "Response body bytes served to clients.");
   readonly storageErrors = new Counter("bunten_storage_errors_total", "Failed storage operations: writes of verified objects, and reads and writes of shared mutable copies.");
   readonly overloadRejections = new Counter("bunten_overload_rejections_total", "Requests answered 503 because a fetch queue or a byte budget (spool, mutable fetches) was full.");
-  readonly policyDecisions = new Counter("bunten_policy_decisions_total", "Policy decisions by ecosystem, policy (deny, min_release_age, private) and mode (enforce, audit).");
+  readonly policyDecisions = new Counter("bunten_policy_decisions_total", "Policy decisions by ecosystem, policy (deny, min_release_age, provenance, private) and mode (enforce, audit).");
   readonly denyReloadFailures = new Counter("bunten_deny_reload_failures_total", "Reloads of the deny object that failed; the last good list stayed in force.");
   readonly denyRules = new Gauge("bunten_deny_rules", "Deny rules in force, by source (config, object).");
   readonly denyLastLoad = new Gauge("bunten_deny_last_load_timestamp_seconds", "Unix time of the last successful read of the deny object.");

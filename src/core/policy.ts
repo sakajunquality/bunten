@@ -8,6 +8,8 @@
  *   rule is checked on the version the upstream metadata gives an object.
  * - Private names: names that are answered 404 and never looked up upstream.
  * - Minimum release age (npm): a version younger than the limit is not filled.
+ * - Provenance (npm): a version whose provenance attestation does not verify,
+ *   or that has none where one is required, is not filled.
  *
  * Every decision is made on a route's {@link Subject}, which the adapters build
  * from validated path components, and on rules that were validated when they
@@ -25,7 +27,8 @@ import { goRules } from "../adapters/go.ts";
 import { npmRules } from "../adapters/npm.ts";
 import type { Storage, StoredObject } from "../storage/types.ts";
 import type { Metrics } from "./metrics.ts";
-import type { Release, RuleGrammar, Subject } from "./types.ts";
+import { provenanceProblem, type ProvenanceTrust } from "./provenance.ts";
+import type { DigestAlgorithm, Release, RuleGrammar, Subject } from "./types.ts";
 
 const GRAMMARS = { npm: npmRules, go: goRules, github: githubRules } satisfies Record<string, RuleGrammar>;
 export type Ecosystem = keyof typeof GRAMMARS;
@@ -485,6 +488,14 @@ export interface PolicyConfig {
   minReleaseAgeMode: PolicyMode;
   /** Name and prefix rules for names that are never looked up upstream. */
   private: Rule[];
+  /**
+   * What npm provenance attestations are verified against. Undefined turns the
+   * check off.
+   */
+  provenance?: ProvenanceTrust;
+  /** npm name and prefix rules for packages whose versions must have provenance. */
+  provenanceRequire: Rule[];
+  provenanceMode: PolicyMode;
 }
 
 /** An answer the policy gives in place of the route's. */
@@ -493,7 +504,6 @@ export interface Verdict {
   message: string;
 }
 
-/** The part of the policy the engine asks while it fills an immutable object. */
 /**
  * The part of the policy the engine asks about an immutable object.
  *
@@ -543,6 +553,32 @@ export interface FillPolicy {
    * could not be fetched). Returns whether the fill has to stop.
    */
   ageUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean;
+  /**
+   * Whether the provenance of this version has to be verified before it is
+   * filled: true when the check is on and the metadata says the version has a
+   * provenance attestation, or a rule requires one. False costs the caller
+   * nothing.
+   */
+  needsProvenance(ecosystem: string, subject: Subject, release: Release): boolean;
+  /**
+   * Called when {@link needsProvenance} said so, before the object is asked
+   * for. `digest` is what the object must hash to. `attestations` is the
+   * parsed attestation document of the version, as upstream sent it, or
+   * undefined when the metadata names none. Returns the reason the fill is
+   * refused, or null.
+   */
+  checkProvenance(
+    ecosystem: string,
+    subject: Subject,
+    release: Release,
+    digest: { algorithm: DigestAlgorithm; digests: readonly string[] },
+    attestations: unknown,
+  ): string | null;
+  /**
+   * The attestations the metadata names could not be fetched, for `reason`.
+   * Returns whether the fill has to stop.
+   */
+  provenanceUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean;
 }
 
 export interface PolicyDeps {
@@ -555,6 +591,7 @@ export class Policy implements FillPolicy {
   readonly deny: DenyList;
   private readonly privateNames: RuleSet;
   private readonly ageExclusions: RuleSet;
+  private readonly provenanceRequired: RuleSet;
   private readonly metrics: Metrics;
   private readonly now: () => number;
   private readonly log: LogLimiter;
@@ -571,6 +608,7 @@ export class Policy implements FillPolicy {
     this.deny = new DenyList({ fixed: cfg.deny, storage: deps.storage, key: cfg.denyObject, metrics: deps.metrics, now: this.now });
     this.privateNames = RuleSet.of(cfg.private);
     this.ageExclusions = RuleSet.of(cfg.minReleaseAgeExclude);
+    this.provenanceRequired = RuleSet.of(cfg.provenanceRequire);
   }
 
   /**
@@ -691,7 +729,46 @@ export class Policy implements FillPolicy {
     return null;
   }
 
-  private decided(ecosystem: string, policy: "deny" | "min_release_age", mode: PolicyMode, line: string): void {
+  needsProvenance(ecosystem: string, subject: Subject, release: Release): boolean {
+    if (ecosystem !== "npm" || this.cfg.provenance === undefined) return false;
+    return release.provenance === true || this.provenanceRequired.match(ecosystem, { name: subject.name }) !== null;
+  }
+
+  checkProvenance(
+    ecosystem: string,
+    subject: Subject,
+    release: Release,
+    digest: { algorithm: DigestAlgorithm; digests: readonly string[] },
+    attestations: unknown,
+  ): string | null {
+    const trust = this.cfg.provenance;
+    if (trust === undefined) return null;
+    let problem: string | null;
+    if (attestations === undefined) {
+      // Asked without a document only when a rule requires provenance.
+      const rule = this.provenanceRequired.match(ecosystem, { name: subject.name });
+      problem = `the metadata names no provenance attestation${rule === null ? "" : `, and rule ${rule} requires one`}`;
+    } else if (digest.algorithm !== "sha512") {
+      // A provenance statement names the SHA-512 of the tarball. Every version that has one has that digest in its metadata.
+      problem = "the metadata gives no sha512 digest to compare the attestation with";
+    } else {
+      problem = provenanceProblem(attestations, { name: subject.name, version: release.version, sha512: digest.digests }, trust);
+    }
+    if (problem === null) return null;
+    const line = `${subjectText(ecosystem, { name: subject.name, version: release.version })}: provenance is not verified: ${problem}`;
+    this.decided(ecosystem, "provenance", this.cfg.provenanceMode, line);
+    return this.cfg.provenanceMode === "enforce" ? line : null;
+  }
+
+  provenanceUnavailable(ecosystem: string, subject: Subject, release: Release, reason: string): boolean {
+    // Enforce mode fails closed, with the gateway error the caller gives.
+    if (this.cfg.provenanceMode === "enforce") return true;
+    const text = subjectText(ecosystem, { name: subject.name, version: release.version });
+    this.decided(ecosystem, "provenance", "audit", `${text}: provenance is not verified: attestations unavailable (${reason})`);
+    return false;
+  }
+
+  private decided(ecosystem: string, policy: "deny" | "min_release_age" | "provenance", mode: PolicyMode, line: string): void {
     this.metrics.policyDecisions.inc({ ecosystem, policy, mode });
     this.log.warn(`[bunten] policy ${policy} (${mode}): ${line}`);
   }
@@ -710,6 +787,14 @@ export class Policy implements FillPolicy {
     if (this.cfg.minReleaseAgeMs > 0) {
       parts.push(
         `npm minimum release age (${this.cfg.minReleaseAgeMode}): ${formatDuration(this.cfg.minReleaseAgeMs)}, ${this.ageExclusions.size} exclusion(s)`,
+      );
+    }
+    if (this.cfg.provenance !== undefined) {
+      const { root, issuers } = this.cfg.provenance;
+      parts.push(
+        `npm provenance (${this.cfg.provenanceMode}): verified where the metadata names an attestation, required by ${this.provenanceRequired.size} rule(s); ` +
+          `trusted root with ${root.authorities.length} certificate authority(ies), ${root.tlogs.size} transparency log(s), ${root.ctlogs.size} certificate transparency log(s); ` +
+          `${issuers.length} OIDC issuer(s)`,
       );
     }
     if (this.privateNames.size > 0) parts.push(`private names: ${this.privateNames.size} rule(s)`);

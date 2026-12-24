@@ -8,6 +8,9 @@
  *   /-/npm/v1/attestations/<spec>, /-/npm/v1/keys       -> mutable
  *   everything else                                      -> deny
  *
+ * A tarball route also says where the policy can look things up for its
+ * version: the digest, the publish time and the attestations.
+ *
  * Every route about a package carries a subject (see `Subject`): the package
  * name and, where the path shows one, the version.
  */
@@ -15,6 +18,7 @@
 import { safeSegments } from "../core/path.ts";
 import type {
   Adapter,
+  AttestationResolver,
   DigestAlgorithm,
   DigestResolver,
   ExpectedDigest,
@@ -31,6 +35,8 @@ const TARBALL_RE = /^[A-Za-z0-9~][A-Za-z0-9._~+-]*\.tgz$/;
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+~-]*$/;
 /** Longest version accepted from metadata (npm's own limit for a version string is 256). */
 const MAX_VERSION_LENGTH = 256;
+/** Largest attestation document read for the policy. One with two attestations is about 15 kB. */
+const MAX_ATTESTATION_BYTES = 4 * 1024 * 1024;
 const ATTESTATION_RE =
   /^\/-\/npm\/v1\/attestations\/(?:(?:@|%40)([A-Za-z0-9~][A-Za-z0-9._~-]*)%2[fF])?([A-Za-z0-9~][A-Za-z0-9._~-]*)@([A-Za-z0-9][A-Za-z0-9._+~-]*)$/;
 
@@ -138,6 +144,7 @@ export function classifyNpm(path: string, headers: Headers): Route {
       contentType: "application/octet-stream",
       expectedDigest: tarballDigest(pkg, tarballPath),
       releaseTime: publishTime(pkg),
+      attestations: attestations(pkg),
       subject: { name: pkg, version: tarballVersion(unscoped, rest[1]!) },
     };
   }
@@ -169,7 +176,7 @@ function tarballVersion(unscoped: string, file: string): string | undefined {
 
 // ---------------------------------------------------------------- verification
 
-type Dist = { tarball?: unknown; integrity?: unknown; shasum?: unknown };
+type Dist = { tarball?: unknown; integrity?: unknown; shasum?: unknown; attestations?: unknown };
 
 interface PackageDoc {
   versions?: Record<string, { dist?: Dist }>;
@@ -213,7 +220,9 @@ function tarballDigest(pkg: string, tarballPath: string): DigestResolver {
         continue;
       }
       const digest = expectedDigestOf(found.dist);
-      const result: ExpectedDigest = digest.ok ? { ...digest, release: { version: found.version } } : digest;
+      const result: ExpectedDigest = digest.ok
+        ? { ...digest, release: { version: found.version, provenance: announcesProvenance(found.dist) } }
+        : digest;
       let made = lookups.get(meta.copy);
       if (!made) lookups.set(meta.copy, (made = new Map()));
       made.set(want, result);
@@ -278,6 +287,41 @@ function publishTime(pkg: string): ReleaseTimeResolver {
       if (publishedAt !== undefined) break;
     }
     return last;
+  };
+}
+
+/** Whether a version's `dist` says the registry holds a provenance attestation for it (`dist.attestations.provenance`). */
+function announcesProvenance(dist: Dist): boolean {
+  const provenance = ownValue(ownValue(dist, "attestations"), "provenance");
+  return typeof provenance === "object" && provenance !== null;
+}
+
+/**
+ * Resolver for the attestations of a version: the registry's
+ * `/-/npm/v1/attestations/<name>@<version>` document, read through the mutable
+ * cache under the key a client's request for it has. The document is parsed
+ * and nothing more: what it claims is for the policy to verify.
+ */
+function attestations(pkg: string): AttestationResolver {
+  return async (ctx, version) => {
+    if (!VERSION_RE.test(version)) return { ok: false, reason: "the version cannot be asked for" };
+    const meta = await ctx.fetchMutable(
+      `npm/attestations/${pkg}@${version}`,
+      { path: `/-/npm/v1/attestations/${pkg.replace("/", "%2f")}@${version}`, headers: { accept: "application/json" } },
+    );
+    if (!meta) return { ok: false, reason: "the attestations cannot be fetched" };
+    try {
+      const body = await meta.read();
+      if (body === null) return { ok: false, reason: "the attestations cannot be decoded" };
+      if (body.byteLength > MAX_ATTESTATION_BYTES) return { ok: false, reason: "the attestation document is too large" };
+      try {
+        return { ok: true, document: JSON.parse(new TextDecoder().decode(body)) as unknown };
+      } catch {
+        return { ok: false, reason: "the attestation document is not valid JSON" };
+      }
+    } finally {
+      meta.release();
+    }
   };
 }
 

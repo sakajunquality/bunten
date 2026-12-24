@@ -24,9 +24,11 @@
  *     503 when full);
  *  3. the expected digest, if the route has one, is resolved BEFORE downloading
  *     (unless the deny check above has resolved it); the metadata that gives
- *     the digest also names the version. A minimum release age is checked
- *     when the upstream response arrives, on its Last-Modified header, before
- *     a byte of the body is kept;
+ *     the digest also names the version. Where the policy asks for it, the
+ *     version's provenance attestation is fetched and verified next, before
+ *     the object is asked for. A minimum release age is checked when the
+ *     upstream response arrives, on its Last-Modified header, before a byte
+ *     of the body is kept;
  *  4. the upstream body is streamed to a spool file while being hashed, capped
  *     at maxObjectBytes, and all spool files together at spoolMaxBytes;
  *  5. on digest match the spool file is put-if-absent into storage, and the
@@ -80,6 +82,7 @@ import { SingleFlight } from "./singleflight.ts";
 import { ensureSpoolDir } from "./spool.ts";
 import type {
   Adapter,
+  Attestations,
   CachedResponse,
   DigestAlgorithm,
   DigestResolver,
@@ -378,6 +381,13 @@ export class Engine {
     // the look at the deny list after the fill are about this version.
     const release = expected?.release;
 
+    // Provenance is verified before the object is asked for: no upstream
+    // response is held open while the attestations are fetched.
+    if (expected) {
+      const stop = await this.checkProvenance(adapter, route, expected);
+      if (stop !== null) return stop;
+    }
+
     const up = await this.openForFill(adapter, route, release);
     if (up.kind !== "ok") return up;
 
@@ -419,6 +429,44 @@ export class Engine {
       if (deleted) hold.release();
       else console.error(`[bunten] could not delete spool file ${spoolPath}; its size stays counted in the spool budget`);
     }
+  }
+
+  /**
+   * Verify the provenance of the version a fill is for, where the policy asks
+   * for it. Returns why the fill ends here, or null if it goes on. The
+   * attestations are fetched only when the metadata names some: a version
+   * that must have provenance and has none is refused without a request.
+   */
+  private async checkProvenance(
+    adapter: Adapter,
+    route: Extract<Route, { class: "immutable" }>,
+    expected: Resolved,
+  ): Promise<FillResult | null> {
+    const { policy } = this.opts;
+    const subject = route.subject;
+    const release = expected.release;
+    if (!release || !subject || !policy.needsProvenance(adapter.name, subject, release)) return null;
+
+    let document: unknown;
+    if (release.provenance && route.attestations) {
+      let a: Attestations;
+      try {
+        a = await route.attestations(this.verifyContext(adapter), release.version);
+      } catch (e) {
+        if (!(e instanceof OverloadedError)) throw e;
+        // As for the digest: no capacity to fetch is an overload. Audit mode does not refuse for it.
+        return policy.provenanceUnavailable(adapter.name, subject, release, "no capacity to fetch the attestations") ? { kind: "busy" } : null;
+      }
+      if (!a.ok) {
+        return policy.provenanceUnavailable(adapter.name, subject, release, a.reason)
+          ? { kind: "error", reason: `provenance unavailable: ${a.reason}` }
+          : null;
+      }
+      // A document that is no object at all is still a document: it fails the check, it is not "none".
+      document = a.document ?? null;
+    }
+    const refusal = policy.checkProvenance(adapter.name, subject, release, expected, document);
+    return refusal === null ? null : { kind: "refused", reason: refusal };
   }
 
   /**
