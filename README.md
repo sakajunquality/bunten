@@ -23,7 +23,9 @@ attestations, and private names that are never looked up upstream. See
 
 It runs on Bun with TypeScript and has no runtime dependencies.
 
-> Status: early skeleton. See [Not implemented yet](#not-implemented-yet).
+> Status: early. It has been tried on an EKS cluster with S3 storage. See
+> [Not implemented yet](#not-implemented-yet) for what is missing and what has
+> not run against a real cloud.
 
 ## How it works
 
@@ -461,6 +463,81 @@ URL must name the exact release and platform.
   that contain `/` or `@`, and tag or asset names longer than 100 characters.
 - **Large assets.** The whole download must finish within
   `BUNTEN_UPSTREAM_TIMEOUT` and fit in `BUNTEN_MAX_OBJECT_BYTES`.
+
+## Running on Kubernetes
+
+[`examples/kubernetes/bunten.yaml`](examples/kubernetes/bunten.yaml) is a
+Deployment with S3 storage to start from: a service account, two replicas, a
+Service, a PodDisruptionBudget and a NetworkPolicy.
+[`examples/kubernetes/runner-egress.yaml`](examples/kubernetes/runner-egress.yaml)
+is the egress policy for the runner pods. Both pass schema validation, and the
+image starts with the security context they set. They have not been applied to
+a cluster as they are: read them before you use them.
+
+**The pod**
+
+- **Read-only root filesystem.** The only path bunten writes is the spool
+  directory, `/tmp/bunten-spool`. Mount an `emptyDir` at `/tmp` and give it at
+  least `BUNTEN_SPOOL_MAX_BYTES` (default `2GiB`). With `fs` storage, mount a
+  volume for `BUNTEN_FS_ROOT` as well.
+- **No key in the cluster.** With `s3` or `gcs` storage the credentials come
+  from the pod's service account. See [Credentials](#credentials) for what
+  each platform needs and which permissions the role must have.
+- **Memory.** bunten holds the metadata cache (`BUNTEN_MUTABLE_CACHE_BYTES`,
+  `256MiB`) and the metadata being fetched
+  (`BUNTEN_MUTABLE_FETCH_BUDGET_BYTES`, `512MiB`) in memory, besides the
+  runtime. Tarballs go to the spool on disk, not to memory. The example asks
+  for `1Gi` and limits at `2Gi`; that is a starting point, not a measurement.
+- **Replicas.** bunten keeps no state of its own, so any number of replicas
+  can run behind one Service. The metadata cache is per pod: each replica
+  fetches a package document once per `BUNTEN_MUTABLE_TTL`, and a new pod
+  starts with an empty one. Two pods that fill the same object at the same
+  time both download it; one stores it, and both serve what is stored.
+- **A Service named `bunten`.** Kubernetes then sets `BUNTEN_PORT` to an
+  address in every pod of the namespace. Since `v0.3.0` bunten ignores that
+  value with a warning; `enableServiceLinks: false` avoids the warning.
+- **Probes.** `/healthz` answers `ok` as soon as bunten listens. It does not
+  look at storage or upstream.
+
+**The network**
+
+bunten has no authentication. Whoever reaches its port can read through it,
+and it is the NetworkPolicy that says who that is.
+
+- **Into bunten:** the runner pods, and whatever scrapes `/metrics`.
+- **Out of bunten:** DNS, and https to the registries, the bucket and the
+  token service of your cloud. A credential service that is reached by
+  address needs its own rule: the EKS Pod Identity agent, the instance
+  metadata service or the GKE metadata server.
+- **Out of the runners:** this is what makes the [policy](#policy) binding. A
+  runner that can reach a registry directly is not bound by the deny list or
+  the minimum release age, and pnpm and Bun without a lockfile go there on
+  their own (see [Usage](#usage)). Allow the runners to reach bunten and what
+  else they need, and not the public registries.
+- A NetworkPolicy matches addresses, not host names. To allow a runner to
+  reach its Git host and nothing else on the internet, use the host name rules
+  of your CNI or an egress proxy.
+- With `BUNTEN_SERVE_MODE=redirect` the runners download stored objects from
+  S3 themselves, so they need a way to the bucket as well.
+
+**The runners**
+
+Point the package managers at the Service, for example in the runner pod's
+environment:
+
+```yaml
+env:
+  - name: npm_config_registry          # npm and pnpm
+    value: http://bunten.ci.svc:8080/npm/
+  - name: BUN_CONFIG_REGISTRY          # Bun
+    value: http://bunten.ci.svc:8080/npm/
+  - name: GOPROXY                      # go
+    value: http://bunten.ci.svc:8080/go,direct
+```
+
+Without `,direct`, a module that bunten answers 404 for (a
+[private name](#private-names), or a module the proxy does not have) fails
+instead of being fetched from its own host.
 
 ## Policy
 
@@ -1273,10 +1350,13 @@ it in `src/server.ts`.
   a bucket that does not exist the same way as for a missing key. With a
   wrong `BUNTEN_S3_BUCKET` every request is fetched from upstream and then
   fails with `502` when it cannot be stored.
-- **Nothing cloud-specific has run against a real cloud.** The S3 and GCS
-  backends, the conditional writes and every credential source (IRSA, EKS Pod
-  Identity, the instance metadata service, the Google metadata server, Workload
-  Identity Federation, key files) are tested only against fake endpoints.
+- **Only part of the cloud side has run against a real cloud.** `v0.2.1` was
+  tried on an EKS cluster: S3 storage with a bucket encrypted with SSE-KMS,
+  credentials from EKS Pod Identity, and `redirect` serve mode. Everything
+  else is tested only against fake endpoints: the GCS backend, IRSA, the
+  instance metadata service, the Google metadata server, Workload Identity
+  Federation and key files. That S3 refuses a second write of the same key
+  has not been observed on real S3 either.
 - `redirect` serve mode is wired up only for S3 (`presignGet`). The GCS backend
   has no presigned URLs.
 - No Azure Blob Storage backend.

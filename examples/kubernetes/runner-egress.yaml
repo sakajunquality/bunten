@@ -1,0 +1,42 @@
+# Egress of the CI runner pods: the part that makes the policy binding. A
+# runner that can reach a registry directly is not bound by bunten's deny list,
+# and pnpm and Bun without a lockfile go there on their own, because metadata
+# still names registry.npmjs.org as the tarball host.
+#
+# This is an example of the shape, not a complete policy: a runner needs more
+# than bunten (its control plane, the Git host, your artifact store). A
+# NetworkPolicy matches addresses, not host names, so those are best allowed
+# with your CNI's host name rules or through an egress proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runner-egress
+  namespace: ci-runners
+spec:
+  # Every pod in the namespace. Narrow it to your runner pods' labels if the
+  # namespace holds other things.
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # bunten.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bunten
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Add here what else the runners need. Do not add the public registries.
