@@ -3,11 +3,14 @@
  * `bun run src/main.ts` works with no configuration (fs storage in ./data).
  */
 
+import { readFileSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRepo } from "./adapters/github.ts";
 import { parseRule, type PolicyConfig, type PolicyMode, type Rule } from "./core/policy.ts";
+import type { ProvenanceTrust } from "./core/provenance.ts";
+import { MAX_TRUSTED_ROOT_BYTES, parseTrustedRoot } from "./sigstore/trust.ts";
 import { assertSafeKey, MUTABLE_STORE_PREFIX } from "./storage/types.ts";
 
 export interface AdapterConfig {
@@ -75,7 +78,7 @@ export interface Config {
     /** Hosts ("host" or "host:port") a release download may be redirected to. */
     redirectHosts: string[];
   };
-  /** The deny list, the private names and the minimum release age. */
+  /** The deny list, the private names, the minimum release age and npm provenance. */
   policy: PolicyConfig;
 }
 
@@ -198,6 +201,46 @@ function minReleaseAge(s: string): number {
     throw new Error(`BUNTEN_MIN_RELEASE_AGE needs a unit, for example 7d (got ${s}, which would mean milliseconds)`);
   }
   return ms;
+}
+
+/** The CI systems whose identities the npm registry accepts provenance from. */
+const DEFAULT_PROVENANCE_ISSUERS = "https://token.actions.githubusercontent.com,https://gitlab.com";
+
+/**
+ * The npm provenance check: off, or on with the trust anchors it verifies
+ * against. They are read from the file the operator names; bunten has no copy
+ * of its own and fetches none, so a file that is missing or invalid stops
+ * startup like any other configuration error.
+ */
+function provenance(env: Env, get: (k: string, d: string) => string): ProvenanceTrust | undefined {
+  const mode = get("BUNTEN_NPM_PROVENANCE", "off");
+  if (mode !== "off" && mode !== "verify") throw new Error(`BUNTEN_NPM_PROVENANCE must be off or verify (got ${mode})`);
+  const path = env.BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT;
+  if (mode === "off") {
+    // A list of packages that must have provenance, with the check off, would look like protection and be none.
+    if (env.BUNTEN_NPM_PROVENANCE_REQUIRE) throw new Error("BUNTEN_NPM_PROVENANCE_REQUIRE needs BUNTEN_NPM_PROVENANCE=verify");
+    return undefined;
+  }
+  if (!path) {
+    throw new Error("BUNTEN_NPM_PROVENANCE=verify needs BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT: the path of a Sigstore trusted_root.json");
+  }
+  const issuers = list(get("BUNTEN_NPM_PROVENANCE_ISSUERS", DEFAULT_PROVENANCE_ISSUERS));
+  for (const issuer of issuers) {
+    let ok = false;
+    try {
+      ok = new URL(issuer).protocol === "https:";
+    } catch {
+      // Reported below.
+    }
+    if (!ok) throw new Error(`BUNTEN_NPM_PROVENANCE_ISSUERS: ${JSON.stringify(issuer)} is not an https URL`);
+  }
+  if (issuers.length === 0) throw new Error("BUNTEN_NPM_PROVENANCE_ISSUERS must name at least one OIDC issuer");
+  try {
+    if (statSync(path).size > MAX_TRUSTED_ROOT_BYTES) throw new Error(`the file is larger than ${MAX_TRUSTED_ROOT_BYTES} bytes`);
+    return { root: parseTrustedRoot(readFileSync(path, "utf8")), issuers };
+  } catch (e) {
+    throw new Error(`BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT (${path}): ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**
@@ -340,6 +383,15 @@ export function loadConfig(env: Env = process.env): Config {
     private: rules("BUNTEN_PRIVATE", get("BUNTEN_PRIVATE", ""), (r) =>
       r.kind === "version" ? "a private rule names a package or a prefix, without a version" : null,
     ),
+    provenance: provenance(env, get),
+    provenanceRequire: rules("BUNTEN_NPM_PROVENANCE_REQUIRE", get("BUNTEN_NPM_PROVENANCE_REQUIRE", ""), (r) =>
+      r.ecosystem !== "npm"
+        ? "only npm rules are allowed here; provenance is verified for npm only"
+        : r.kind === "version"
+          ? "a rule here names a package or a scope, without a version"
+          : null,
+    ),
+    provenanceMode: policyMode("BUNTEN_NPM_PROVENANCE_MODE", get("BUNTEN_NPM_PROVENANCE_MODE", "enforce")),
   };
 
   const maxObjectBytes = parseBytes(get("BUNTEN_MAX_OBJECT_BYTES", "512MiB"));

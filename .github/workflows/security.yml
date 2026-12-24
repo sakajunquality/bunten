@@ -86,3 +86,41 @@ jobs:
             ${{ runner.temp }}/container-fixable-vulnerabilities.json
           if-no-files-found: warn
           retention-days: 14
+
+  # The newest published image must still carry build provenance that
+  # verifies: signed through GitHub's Sigstore instance by the Container
+  # workflow of this repository, on a GitHub-hosted runner. The Container
+  # workflow checks this once, before it adds the version tag; this job checks
+  # what the registry serves under that tag from then on. It does not run for
+  # pull requests and pushes: a failure here is about the published image, not
+  # about the change, and a tag that was just pushed has no image yet.
+  attestations:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Find the newest release tag
+        id: release
+        run: |
+          # A page of tags that fails must fail the step, not shorten the list.
+          set -o pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          [[ -n "$tag" ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Verify the build provenance of the published image
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          gh attestation verify "oci://$IMAGE_REPOSITORY:$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/container.yml" \
+            --deny-self-hosted-runners --format json > "$RUNNER_TEMP/verification.json"
+          jq -r --arg image "$IMAGE_REPOSITORY:$RELEASE_TAG" '.[] | .verificationResult
+            | "\($image) sha256:\(.statement.subject[0].digest.sha256) built by \(.signature.certificate.buildSignerURI) from \(.signature.certificate.sourceRepositoryDigest)"' \
+            "$RUNNER_TEMP/verification.json" | tee -a "$GITHUB_STEP_SUMMARY"

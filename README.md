@@ -17,8 +17,9 @@ Supported ecosystems:
 repositories you list. See [GitHub Releases](#github-releases).
 
 It can also refuse packages: a deny list that covers objects already cached, a
-minimum release age for npm versions, and private names that are never looked
-up upstream. See [Policy](#policy).
+minimum release age for npm versions, verification of npm provenance
+attestations, and private names that are never looked up upstream. See
+[Policy](#policy).
 
 It runs on Bun with TypeScript and has no runtime dependencies.
 
@@ -98,19 +99,23 @@ Other behaviour:
 3. **Expected digest.** For npm tarballs, the digest is resolved from metadata
    before anything is downloaded. The same metadata entry names the version
    the tarball belongs to.
-4. **Minimum release age.** If one is set, it is checked when the upstream
+4. **Provenance.** If the check is on and the metadata names a provenance
+   attestation for the version (or a rule requires one), the attestation is
+   fetched and verified before the tarball is asked for. A version that
+   fails ends the fill with `403`. See [Provenance](#provenance).
+5. **Minimum release age.** If one is set, it is checked when the upstream
    response for an npm tarball arrives, on its `Last-Modified` header. A
    version that is too young ends the fill with `403`. The body is not read
    and nothing is stored.
-5. **Spool to disk.** The upstream body is streamed to a temp file in
+6. **Spool to disk.** The upstream body is streamed to a temp file in
    `BUNTEN_SPOOL_DIR` and hashed on the way. Memory use per fill is one chunk.
    A body over `BUNTEN_MAX_OBJECT_BYTES` is aborted. All spool files together
    stay within `BUNTEN_SPOOL_MAX_BYTES`; a fill that does not fit answers `503`
    with `Retry-After: 1`.
-5. **Store.** If the digest matches, the spool file is `putIfAbsent`-ed into
+7. **Store.** If the digest matches, the spool file is `putIfAbsent`-ed into
    storage. The spool file is always deleted afterwards. If the storage write
    fails, the client gets 502; bunten never serves from the spool.
-6. **Serve from storage.** Every waiting request reads the object back from
+8. **Serve from storage.** Every waiting request reads the object back from
    storage. If another pod won the put race, they get the winner's bytes. If
    the object is gone on read-back, the client gets 502. Before that, each
    waiting request is checked against the deny list once more: a rule that
@@ -394,11 +399,11 @@ these counters and gauges:
   objects, and failed reads and writes of shared mutable copies
 - `bunten_overload_rejections_total{ecosystem,class}`: requests answered 503
   because a fetch queue or a byte budget was full
-- `bunten_policy_decisions_total{ecosystem,policy=deny|min_release_age|private,mode=enforce|audit}`:
+- `bunten_policy_decisions_total{ecosystem,policy=deny|min_release_age|provenance|private,mode=enforce|audit}`:
   refusals (`enforce`) and would-be refusals (`audit`). A decision of the deny
   list or the private names is counted once per request. A decision of the
-  minimum release age is counted once per fill, however many requests wait
-  for it
+  minimum release age or of the provenance check is counted once per fill,
+  however many requests wait for it
 - `bunten_deny_reload_failures_total`: reloads of the deny object that failed
 - `bunten_deny_rules{source=config|object}` (gauge): deny rules in force
 - `bunten_deny_last_load_timestamp_seconds` (gauge): when the deny object was
@@ -460,13 +465,14 @@ URL must name the exact release and platform.
 ## Policy
 
 The policy lets an operator stop a package that upstream still serves, or that
-bunten has already cached. It has three parts. Each is off until it is
+bunten has already cached. It has four parts. Each is off until it is
 configured.
 
 | Part | What it stops | Answer |
 | ---- | ------------- | ------ |
 | [Deny list](#deny-list) | A package, or one version of it. This includes objects already in storage | `403` |
 | [Minimum release age](#minimum-release-age) (npm only) | A version that was published less than a set time ago | `403` |
+| [Provenance](#provenance) (npm only) | A version whose provenance attestation does not verify, or that has none where you require one | `403` |
 | [Private names](#private-names) | Names that must never be looked up on a public registry | `404` |
 
 Every decision is made on the package name and version that the adapter has
@@ -691,6 +697,109 @@ npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
   GitHub's asset host do send `Last-Modified` on these files, but it has not
   been checked what the header means there, and bunten does not use it.
 
+### Provenance
+
+A package published with `npm publish --provenance` (or through npm's trusted
+publishing) comes with a provenance attestation: a statement, signed through
+[Sigstore](https://www.sigstore.dev/) by the CI system that built it, that
+names the package, the version and the SHA-512 of the tarball. The registry
+serves it at `/-/npm/v1/attestations/<name>@<version>` and names it in the
+version's metadata (`dist.attestations`).
+
+With `BUNTEN_NPM_PROVENANCE=verify` bunten verifies that statement before it
+fills a tarball. A version that fails is answered `403`, and nothing is
+downloaded or stored:
+
+```
+npm:foo@1.2.3: provenance is not verified: the attestation is about another package, version or file
+```
+
+```sh
+export BUNTEN_NPM_PROVENANCE=verify
+export BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT=/etc/bunten/trusted_root.json
+export BUNTEN_NPM_PROVENANCE_REQUIRE='npm:@acme-oss/*,npm:some-lib'
+```
+
+- **Which versions are checked.** Every version whose metadata names a
+  provenance attestation. A version without one is filled as before, unless
+  `BUNTEN_NPM_PROVENANCE_REQUIRE` covers its package: these name and scope
+  rules list the packages whose versions must have provenance. Most packages
+  on the public registry have none, so there is no setting that requires it
+  everywhere.
+- **Without `BUNTEN_NPM_PROVENANCE_REQUIRE`, the check does not stop a
+  version that was published without provenance.** Somebody who publishes
+  with a stolen token simply publishes without it. List the packages you know
+  to publish with provenance; for those, a version without it is refused.
+- **What is verified.** For every provenance attestation the registry holds
+  for the version (there has to be at least one):
+  1. The signature of the statement, with the key of the signing certificate.
+  2. The certificate: issued by a Fulcio certificate authority of the trusted
+     root, a code signing certificate, valid at the time the signature was
+     logged, and carrying a signed certificate timestamp of a certificate
+     transparency log of the trusted root.
+  3. The Rekor transparency log entry: the log's signature over the entry and
+     its time, the inclusion proof up to a checkpoint the log signed, and
+     that the entry is about this statement, this signature and this
+     certificate. A bundle of the oldest format (v0.1) has no inclusion proof; for it the log's signature over the entry
+     is what is checked.
+  4. The identity: the certificate was issued to an identity of one of the
+     OIDC issuers in `BUNTEN_NPM_PROVENANCE_ISSUERS` (by default GitHub
+     Actions and GitLab.com, the CI systems the npm registry accepts
+     provenance from).
+  5. The statement: an in-toto statement with a SLSA provenance predicate
+     (v0.2 or v1) whose subject is `pkg:npm/<name>@<version>` with the
+     SHA-512 that the metadata gives the tarball. The downloaded bytes are
+     then compared with that digest, as always.
+- **What is not verified.** Which repository or workflow built the package.
+  The check proves that a build on an allowed CI system produced exactly
+  these bytes and that the transparency logs recorded it. It does not prove
+  that it was the right repository; the registry compares the repository
+  with the package's `repository` field when the version is published, and
+  bunten does not repeat that. The registry's own publish attestation
+  (signed with a registry key) is not looked at.
+- **The trusted root is a file you supply.**
+  `BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT` is the path of a Sigstore
+  `trusted_root.json`: the Fulcio certificate authorities and the keys of
+  the transparency logs, each with the period it is valid for. bunten has no
+  copy built in and fetches none, so it trusts exactly what you give it. Take
+  the file from Sigstore's TUF repository with a client that verifies it,
+  for example:
+
+  ```sh
+  gh attestation trusted-root | head -n 1 > trusted_root.json   # the first line is the public Sigstore instance
+  ```
+
+  Mount it into the pod (a ConfigMap will do; the file holds no secret). It is
+  read once at startup. A file that is missing or invalid stops startup.
+  Sigstore changes its keys rarely; when it does, replace the file and
+  restart, or attestations signed with the new keys are refused.
+- **Checked when a tarball is filled, not when it is served.** As with the
+  minimum release age, stored objects are not checked again. Tarballs stored
+  before the setting was turned on, or while it was in audit mode, are
+  served.
+- **The attestations are fetched before the tarball**, through the same
+  cache as a client's request for them, and only when the metadata names
+  some. A required package whose metadata names none is refused without a
+  further request.
+- **Unavailable is refused.** If the metadata names an attestation and the
+  registry does not deliver it (an error, a 404, a document that is not
+  JSON), the fill ends with `502`, or with `503` if there was no capacity to
+  fetch it. A version whose metadata has no SHA-512 digest, or more than
+  one, cannot be verified and is refused: the fill accepts any digest the
+  metadata lists, and the statement vouches for one.
+- **A refusal is not remembered**, and nothing from the attestation document
+  is written into a log line or a response: every reason is a fixed text.
+- **Audit mode.** With `BUNTEN_NPM_PROVENANCE_MODE=audit` nothing is refused.
+  A version that would be refused is logged and counted, then filled and
+  stored as usual.
+- **Not supported.** Attestations recorded only in a Rekor v2 log (the public
+  registry does not write these today), attestations signed with a bare key,
+  and Sigstore instances whose logs do not use ECDSA P-256 keys. Such an
+  attestation does not verify, and the version is refused.
+- **Go and GitHub are not covered.** The `go` command verifies modules
+  against the checksum database itself. For the bunten image, see
+  [Usage](#usage).
+
 ### Private names
 
 `BUNTEN_PRIVATE` lists names that belong to you: `npm:@acme/*`,
@@ -760,6 +869,7 @@ bunten logs each refusal and each audit hit:
 ```
 [bunten] policy deny (enforce): npm:is-odd@3.0.1 is denied by rule npm:is-odd@3.0.1
 [bunten] policy min_release_age (audit): npm:foo@1.2.3 was published 2 days ago; the minimum release age is 7d
+[bunten] policy provenance (enforce): npm:foo@1.2.3: provenance is not verified: the signing certificate is not issued by a trusted certificate authority
 ```
 
 These lines are capped at 50 per 10 seconds, and a following line says how
@@ -832,6 +942,11 @@ you want it gone.
   `Last-Modified` header of the tarball response, and the `time` field of the
   metadata as the fallback. Neither is signed, and the header is not a
   documented contract. It checks only npm tarballs, only when they are filled.
+- **Provenance says who built the bytes, not whether they are good.** A
+  verified attestation proves that a build on an allowed CI system produced
+  the tarball. It does not say which repository it was, and a version
+  published without provenance passes unless you require it for the package.
+  See [Provenance](#provenance).
 
 ## Configuration
 
@@ -884,6 +999,11 @@ the `github` adapter needs `BUNTEN_GITHUB_REPOS`.
 | `BUNTEN_MIN_RELEASE_AGE` | `0` (off) | Minimum age of an npm version when its tarball is filled, such as `7d`. A younger version is answered 403 and not stored. A number without a unit is refused, except `0` |
 | `BUNTEN_MIN_RELEASE_AGE_EXCLUDE` | – | npm rules, comma-separated, that skip the age check |
 | `BUNTEN_MIN_RELEASE_AGE_MODE` | `enforce` | `enforce` or `audit`, as for the deny list |
+| `BUNTEN_NPM_PROVENANCE` | `off` | `verify` verifies the [provenance attestation](#provenance) of an npm version before its tarball is filled, where the metadata names one. A version that fails is answered 403 and not stored |
+| `BUNTEN_NPM_PROVENANCE_TRUSTED_ROOT` | – | Path of the Sigstore `trusted_root.json` that attestations are verified against. Needed with `verify`. Read at startup; at most 1MiB |
+| `BUNTEN_NPM_PROVENANCE_REQUIRE` | – | npm name and scope rules, comma-separated, for packages whose versions must have provenance. Needs `verify` |
+| `BUNTEN_NPM_PROVENANCE_ISSUERS` | `https://token.actions.githubusercontent.com,https://gitlab.com` | OIDC issuers whose identities may sign provenance, comma-separated |
+| `BUNTEN_NPM_PROVENANCE_MODE` | `enforce` | `enforce` or `audit`, as for the deny list |
 | `BUNTEN_PRIVATE` | – | Name and prefix rules, comma-separated, for names that are answered 404 and never looked up upstream |
 
 Durations accept `ms`, `s`, `m`, `h` and `d`. Sizes accept `B`, `KB`/`KiB`,
@@ -1034,6 +1154,11 @@ hostile:
 - **Verified npm tarballs.** An npm tarball is stored only after its hash
   matches the registry's published integrity value. Go modules and GitHub
   release assets are stored unverified.
+- **Provenance is verified against your trust anchors only.** With the
+  [provenance check](#provenance) on, an attestation is verified against the
+  Sigstore trusted root file you supply. Nothing the registry sends, and no
+  certificate inside an attestation, is a trust anchor. The verifier is
+  bunten's own code and has not been audited.
 - **The policy cannot be moved by a client.** Deny rules, private names and
   the minimum release age are checked against names and versions that the
   adapters have validated, and against rules that were validated when they
@@ -1041,7 +1166,8 @@ hostile:
   upstream is contacted. No client request can read or write the deny object:
   every key a request produces starts with an adapter's name or with
   `mutable/`, and the object's key may not. Where the policy cannot decide, it refuses: an
-  unknown publish time is too young, a failed reload keeps the last list, and
+  unknown publish time is too young, a provenance attestation that cannot be
+  fetched or does not verify stops the fill, a failed reload keeps the last list, and
   until a configured deny object has been read once, requests about a package
   get 503.
 - **The policy is as trustworthy as the bucket and the network.** Whoever can
@@ -1113,6 +1239,11 @@ it in `src/server.ts`.
   package.
 - **No minimum release age for Go and GitHub.** See
   [Minimum release age](#minimum-release-age).
+- **Provenance is not tied to a repository.** The check does not compare the
+  repository or workflow in a provenance statement with anything, and stored
+  tarballs are not verified again. The trusted root is read once at startup
+  and is not updated through TUF. Rekor v2 entries are not supported. See
+  [Provenance](#provenance).
 - **Too-new versions are not hidden from metadata.** A client is not steered
   to an older version; an install that resolves to a too-new version fails.
 - **No local file as a deny source.** The deny object is read through the

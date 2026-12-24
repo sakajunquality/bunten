@@ -428,6 +428,9 @@ describe("policy configuration", () => {
       minReleaseAgeExclude: [],
       minReleaseAgeMode: "enforce",
       private: [],
+      provenance: undefined,
+      provenanceRequire: [],
+      provenanceMode: "enforce",
     });
   });
 
